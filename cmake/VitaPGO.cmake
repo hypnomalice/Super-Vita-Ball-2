@@ -1,0 +1,45 @@
+if(NOT SMBITA_BOOT_GAME OR NOT SMBITA_USE_GXM OR NOT CMAKE_C_COMPILER_ID STREQUAL "GNU")
+    message(FATAL_ERROR "Vita PGO requires the GCC/GXM Main Game build")
+endif()
+
+set(_profile_dir "${CMAKE_BINARY_DIR}/pgo-data")
+if(SMBITA_PGO STREQUAL "GENERATE")
+    set(_profile_flags "-fprofile-generate=${_profile_dir}" -fno-profile-values
+        -fprofile-info-section -fprofile-update=atomic)
+    target_sources(smbita PRIVATE src/vita_pgo.c)
+    target_compile_definitions(smbita PRIVATE SMBITA_PGO_GENERATE=1)
+    set(_profile_script "${CMAKE_CURRENT_SOURCE_DIR}/cmake/VitaProfileInfo.ld")
+    target_link_options(smbita PRIVATE "-Wl,-T,${_profile_script}")
+    set_property(TARGET smbita APPEND PROPERTY LINK_DEPENDS "${_profile_script}")
+elseif(SMBITA_PGO STREQUAL "USE")
+    file(GLOB _profiles "${_profile_dir}/*.gcda")
+    if(NOT _profiles)
+        message(FATAL_ERROR "Merge Vita training streams into ${_profile_dir} before compiling PGO")
+    endif()
+    set(_profile_flags "-fprofile-use=${_profile_dir}" -fno-profile-values
+        -fprofile-correction -Werror=missing-profile -Werror=coverage-mismatch)
+else()
+    message(FATAL_ERROR "SMBITA_PGO must be OFF, GENERATE, or USE")
+endif()
+
+foreach(_target IN ITEMS smbita_game smbita_sdk smbita_gx_core smbita_gx_vitagl)
+    target_compile_options(${_target} PRIVATE ${_profile_flags})
+    if(SMBITA_PGO STREQUAL "USE")
+        # These data-only or unlinked archive members have no records in the
+        # Main Game executable. Keep missing records fatal for measured code.
+        get_target_property(_sources ${_target} SOURCES)
+        foreach(_source IN LISTS _sources)
+            if(EXISTS "${_profile_dir}/smbita-training-summary.json")
+                set_property(SOURCE "${_source}" APPEND PROPERTY OBJECT_DEPENDS
+                    "${_profile_dir}/smbita-training-summary.json")
+            endif()
+            if(_source MATCHES "/(mathutil_tables_gen|data_init_gen|font_defs_gen|DEMOFont|ape_face|lens_flare2|rc_names)\\.c$")
+                set_property(SOURCE "${_source}" APPEND PROPERTY COMPILE_OPTIONS -Wno-error=missing-profile)
+            elseif(_source MATCHES "/(mini_ranking|adv|memcard_mkb2|musyx_shim)\\.c$")
+                # These paths are outside the scope of the current Main Game training.
+                set_property(SOURCE "${_source}" APPEND PROPERTY COMPILE_OPTIONS -fno-profile-use)
+            endif()
+        endforeach()
+    endif()
+endforeach()
+target_link_options(smbita PRIVATE ${_profile_flags})

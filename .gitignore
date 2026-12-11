@@ -1,0 +1,41 @@
+# Build outputs and caches
+build/
+build-*/
+cmake-build-*/
+*.o
+*.obj
+*.a
+*.elf
+*.velf
+*.self
+*.bin
+*.vpk
+*.sfo
+*.map
+*.gxp
+*.gtc
+
+# Game dumps, extracted assets, saves, and local emulator/runtime data
+*.iso
+*.gcm
+*.ciso
+*.rvz
+*.gcz
+*.sav
+*.suprx
+assets/
+local-data/
+saves/
+
+# Local upstream checkouts (kept outside git until pinned intentionally)
+upstream/
+decomp/
+smb2-pc/
+
+# OS / editor / Python clutter
+.DS_Store
+Thumbs.db
+__pycache__/
+*.pyc
+.vscode/
+.idea/
