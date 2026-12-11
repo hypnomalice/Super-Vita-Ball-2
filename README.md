@@ -6,6 +6,8 @@
 
 Unofficial native PS Vita port of the **Super Monkey Ball 2** Main Game from GameCube. The Vita release uses the original game data from your own disc and runs with a native GXM renderer.
 
+**Upstream credit to girlyoulookthebest and the SMB2 contributors.** The GameCube decompilation provides the game code, and the PC port provides much of the portable runtime we adapted for Vita. [GameCube decompilation](https://github.com/girlyoulookthebest/smb2-decomp) · [SMB2 PC port](https://github.com/girlyoulookthebest/smb2-pc)
+
 **Best performance at a 500 MHz CPU clock. Works at 444 MHz with no overclock plugin.** The game keeps an existing 500 MHz setting. If you already use [PSVshell](https://github.com/Electry/PSVshell), you can set the CPU to 500 MHz for this app. Heavy scenes and some menus can still drop below 60 FPS, and loads can briefly pause.
 
 ## Install the prerelease
