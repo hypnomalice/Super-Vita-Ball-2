@@ -279,6 +279,27 @@ def adapt_water_surface(source):
 
 
 def adapt_lava_surface(source):
+    # The fountain uses the same two phase samples for all three transforms.
+    phase = '            mtxa_scale_s(1.15f + 0.15f * (math_sin(vtx->angle1) + math_sin(vtx->angle2)));'
+    assert source.count(phase) == 1
+    pos = source.index(phase)
+    end = source.index('            mtxa_to_mtx(*out);', pos)
+    snippet = source[pos:end]
+    for i in (1, 2):
+        assert snippet.count(f'math_sin(vtx->angle{i})') == 3
+        snippet = snippet.replace(f'math_sin(vtx->angle{i})', f'phase{i}')
+    source = source[:pos] + '''            const float phase1 = math_sin(vtx->angle1);
+            const float phase2 = math_sin(vtx->angle2);
+''' + snippet + source[end:]
+    start, _, end = function_span(source, 'fn_1_8010C')
+    # Identical matrix and selector were loaded just before the branch.
+    duplicate = '''        mtxa_push();
+        mtxa_from_translate_xyz(0.0f, scroll->texY2, 0.0f);
+        GXLoadTexMtxImm(mtxa->mtxA, sp28.texMtxId, 1);
+        mtxa_pop();
+'''
+    assert source[start:end].count(duplicate) == 2
+    source = source[:start] + source[start:end].replace(duplicate, '') + source[end:]
     start, _, end = function_span(source, "bg_lava_disp")
     body = source[start:end]
     draw = "                    avdisp_draw_model_unculled_sort_never(gma);"

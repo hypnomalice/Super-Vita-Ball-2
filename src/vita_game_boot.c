@@ -5,12 +5,15 @@
 #include <string.h>
 
 #include "vita_config.h"
+#include "vita_boot_status.h"
 #include "vita_pgo.h"
 #include "vita_services.h"
 #include "gc_memory.h"
 #include "vita_math_context.h"
 #include "vita_pgo.h"
 #include "vita_controls.h"
+#include "vita_touch_ui.h"
+#include "vita_cheats.h"
 #ifndef SMBITA_USE_GXM
 #include "gx_program.h"
 #else
@@ -40,14 +43,32 @@ extern bool render_init(const char *backend, int width, int height, bool vsync, 
 extern bool audio_init(void);
 extern void input_init(void);
 extern void pc_font_ext_init(int locale_id);
+void __real_draw_ui(void);
 
 #ifdef SMBITA_USE_GXM
 extern char *g_curr_main_mode_name, *g_curr_sub_mode_name;
+static int skip_blank_effect_capture = 1;
+int smbita_skip_blank_effect_capture(void)
+{
+    extern int smbita_gxm_readback_unavailable(void);
+    return skip_blank_effect_capture && smbita_gxm_readback_unavailable();
+}
+
 #ifdef SMBITA_PGO_GENERATE
 static int story_profile_complete;
 #endif
 extern unsigned char g_currently_visible_menu_screen;
 extern int16_t current_stage_id;
+void smbita_log_wormhole_warp(void)
+{
+    if (!smbita_load_prof_enabled) return;
+    extern long g_dbg_frame_counter;
+    char row[100];
+    const int n = snprintf(row, sizeof row, "WORMHOLE_WARP f=%ld stage=%d",
+                           g_dbg_frame_counter, current_stage_id);
+    if (n > 0 && (size_t)n < sizeof row) smbita_frame_log_submit(row, (size_t)n);
+}
+
 void __real_pc_srand(unsigned seed);
 void __wrap_pc_srand(unsigned seed) {
     static int first = 1;
@@ -77,7 +98,6 @@ void __real_polydisp_main(void);
 void __real_g_draw_bg(void);
 void __real_g_draw_ball_and_ape(void);
 void __real_g_draw_minimap(void);
-void __real_draw_ui(void);
 void __real_pool_tick(void);
 void __real_tick_events(void);
 void __real_fn_1_D27E4(int mask);
@@ -93,6 +113,36 @@ void smbita_actor_job_end(void);
 int smbita_gxm_background_enabled(void);
 void render_end_frame(void);
 int smbita_scene_actor_scope(int);
+
+int smbita_story_selector_ape_lod(void)
+{
+    FILE *setting = smbita_open_setting("story_selector_ape_lod.txt");
+    if (!setting) return 1;
+    const int use_medium = fgetc(setting) == '1';
+    fclose(setting);
+    return use_medium;
+}
+
+SmbitaStoryDrawProbe smbita_story_draw_begin(void)
+{
+    extern long g_dbg_frame_counter;
+    extern unsigned smbita_gxm_queued_vertex_bytes(void);
+    if (!smbita_core0_audit || g_dbg_frame_counter % 120) return (SmbitaStoryDrawProbe){0};
+    render_end_frame();
+    return (SmbitaStoryDrawProbe){sceKernelGetSystemTimeWide(), smbita_gxm_queued_vertex_bytes()};
+}
+
+void smbita_story_draw_end(const char *component, SmbitaStoryDrawProbe probe)
+{
+    if (!probe.start) return;
+    extern unsigned smbita_gxm_queued_vertex_bytes(void);
+    render_end_frame();
+    char line[126];
+    const int n = snprintf(line, sizeof line, "STORY_UI component=%s us=%llu vertex_bytes=%u",
+        component, (unsigned long long)(sceKernelGetSystemTimeWide() - probe.start),
+        smbita_gxm_queued_vertex_bytes() - probe.vertex_bytes);
+    if (n > 0 && (size_t)n < sizeof line) smbita_frame_log_submit(line, n);
+}
 
 void __wrap_g_draw_ball_and_ape(void) {
     int previous=smbita_scene_actor_scope(1);
@@ -125,11 +175,10 @@ int __wrap_iso_file_read_at(ISOArchive *archive, int index, unsigned int offset,
     }
     if (!started) started = sceKernelGetSystemTimeWide();
     const char *asset = smbita_load_prof_enabled ? iso_entry_name(archive, index) : NULL;
-    if (smbita_game_data_read(archive,index,offset,size,dest)) {
-        smbita_load_prof_read(started, asset, size);
-        return 0;
-    }
-    int result = __real_iso_file_read_at(archive, index, offset, size, dest);
+    int result = smbita_game_data_read(archive,index,offset,size,dest) ? 0 :
+                 __real_iso_file_read_at(archive, index, offset, size, dest);
+    if (result >= 0 && !offset && size == 0x60)
+        smbita_disc_stream_header(archive, index, dest);
     smbita_load_prof_read(started, asset, result < 0 ? 0 : size);
     return result;
 }
@@ -190,17 +239,38 @@ int smbita_loaded_theme;
 static int stage_warm_pending, in_mode_tick;
 struct GMA;
 extern struct GMA *stage_gma, *g_bg_gma;
-extern unsigned smbita_avdisp_warm_archive(const struct GMA *, unsigned gpu_bytes);
+extern unsigned smbita_avdisp_warm_archive(const struct GMA *, unsigned gpu_bytes,
+                                           unsigned input_bytes);
 extern void smbita_gxm_texture_batch_begin(void);
 extern void smbita_gxm_texture_batch_end(void);
 extern void __real_smd_game_ready_init(void);
+extern void __real_smd_sel_ngc_init(void);
+extern void __real_smd_author_play_init(void);
+extern void __real_smd_game_scenario_init(void);
 
 void __wrap_smd_game_ready_init(void) {
+    smbita_cheats_clear_state();
     if (in_mode_tick) smbita_gxm_texture_batch_begin();
     __real_smd_game_ready_init();
 }
 
+void __wrap_smd_sel_ngc_init(void) {
+    if (in_mode_tick) smbita_gxm_texture_batch_begin();
+    __real_smd_sel_ngc_init();
+}
+
+void __wrap_smd_author_play_init(void) {
+    if (in_mode_tick) smbita_gxm_texture_batch_begin();
+    __real_smd_author_play_init();
+}
+
+void __wrap_smd_game_scenario_init(void) {
+    if (in_mode_tick) smbita_gxm_texture_batch_begin();
+    __real_smd_game_scenario_init();
+}
+
 void __wrap_load_stage(int stage_id) {
+    smbita_cheats_clear_state();
     smbita_log_stage_boundary("begin",stage_id);
     if (in_mode_tick) smbita_gxm_texture_batch_begin();
     __real_load_stage(stage_id);
@@ -226,13 +296,18 @@ void __wrap_mode_tick(void) {
     pc_game_set_wide_mode(1);
     in_mode_tick = 0;
     smbita_gxm_texture_batch_end();
-    if (stage_warm_pending && g_curr_main_mode_name && g_curr_sub_mode_name &&
-        !strcmp(g_curr_main_mode_name, "MD_GAME") &&
-        !strncmp(g_curr_sub_mode_name, "SMD_GAME_READY_", sizeof("SMD_GAME_READY_") - 1)) {
+    const int opening_cutscene = g_curr_sub_mode_name &&
+        !strcmp(g_curr_sub_mode_name, "SMD_AUTHOR_PLAY_MAIN");
+    if (stage_warm_pending && g_curr_sub_mode_name &&
+        (!strncmp(g_curr_sub_mode_name, "SMD_GAME_READY_", sizeof("SMD_GAME_READY_") - 1) ||
+         opening_cutscene)) {
         stage_warm_pending = 0;
         const uint64_t warm_start = smbita_load_prof_start();
-        const unsigned stage_lists = smbita_avdisp_warm_archive(stage_gma, 1024u * 1024u);
-        const unsigned background_lists = smbita_avdisp_warm_archive(g_bg_gma, 1536u * 1024u);
+        const unsigned stage_lists = smbita_avdisp_warm_archive(stage_gma,
+            (opening_cutscene ? 2560u : 1024u) * 1024u,
+            (opening_cutscene ? 1024u : 384u) * 1024u);
+        const unsigned background_lists = smbita_avdisp_warm_archive(g_bg_gma, 1536u * 1024u,
+                                                                      384u * 1024u);
         if (warm_start) {
             char row[140];
             const int n = snprintf(row, sizeof row,
@@ -336,6 +411,7 @@ void __wrap_g_draw_minimap(void) {
 }
 
 void __wrap_draw_ui(void) {
+    smbita_touch_ui_begin();
     SmbitaRenderScope scope = smbita_render_prof_begin(LOAD_RENDER_UI);
     smbita_gxm_world_end();
     uint64_t sampled = smbita_hud_probe_begin();
@@ -355,6 +431,7 @@ void __wrap_pool_tick(void) {
 
 void __wrap_tick_events(void) {
     if(smbita_dev_menu_paused())return;
+    smbita_cheats_step();
     uint64_t started=smbita_load_prof_start();
     __real_tick_events();
     smbita_load_prof_end(LOAD_EVENTS_TICK,started);
@@ -380,6 +457,8 @@ static void finish_runtime_diagnostics(void) {
     FILE *log = runtime_diagnostic_log;
     runtime_diagnostic_log = NULL;
     if (!log) return;
+    smbita_dev_benchmark_flush();
+    smbita_cheats_clear_state();
     smbita_gxm_finish_diagnostics(log);
 #ifdef SMBITA_PGO_GENERATE
     if (story_profile_complete) smbita_pgo_checkpoint(401);
@@ -440,6 +519,14 @@ int input_controller_type(void) {
     return 3;
 }
 
+#ifndef SMBITA_USE_GXM
+void __wrap_draw_ui(void)
+{
+    smbita_touch_ui_begin();
+    __real_draw_ui();
+}
+#endif
+
 int smbita_boot_main_game(FILE *log, const char *iso_path) {
     if (log) {
         fprintf(log, "SMBITA Main Game boot starting (iso=%s)\n", iso_path);
@@ -447,6 +534,7 @@ int smbita_boot_main_game(FILE *log, const char *iso_path) {
     }
 
 #ifdef __vita__
+    smbita_setup_qa_saves();
     /* Respect PSVshell overclocks; boost ARM/Bus/GPU/XBAR to full stock max clocks
      * (without these, Vita defaults GPU/Bus to 111 MHz = literally half speed!). */
     if (scePowerGetArmClockFrequency() < 444) scePowerSetArmClockFrequency(444);
@@ -461,6 +549,11 @@ int smbita_boot_main_game(FILE *log, const char *iso_path) {
     /* Reserve 24 MiB GameCube RAM before VitaGL allocates its pools. */
 #ifdef SMBITA_USE_GXM
     smbita_load_prof_init(log);
+    FILE *capture_reference = smbita_open_setting("capture_effects_full.txt");
+    if (capture_reference) {
+        skip_blank_effect_capture = fgetc(capture_reference) != '1';
+        fclose(capture_reference);
+    }
     FILE *catchup = smbita_open_setting("play_catchup.txt");
     play_catchup = catchup && fgetc(catchup) == '1';
     if (catchup) fclose(catchup);
@@ -473,8 +566,10 @@ int smbita_boot_main_game(FILE *log, const char *iso_path) {
 
     if (!platform_load_iso(iso_path)) {
         if (log) fprintf(log, "FATAL: failed to open %s\n", iso_path);
+        smbita_show_disc_error();
         return 11;
     }
+    if (log) fputs("SMBITA game ISO validated\n", log);
 
 #ifndef SMBITA_USE_GXM
     if (smbita_vgl_init(log) != 0) {

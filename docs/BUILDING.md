@@ -1,6 +1,6 @@
 # Building from source
 
-Use Linux or WSL with VitaSDK, Git, CMake, Ninja and Python 3. The prerelease was built with the VitaSDK 2026.08 toolchain. [VitaSDK installation](https://vitasdk.org/)
+Use Linux or WSL with VitaSDK, Git, CMake, Ninja and Python 3. The 1.0 release was built with the VitaSDK 2026.08 toolchain. [VitaSDK installation](https://vitasdk.org/)
 
 Check out the matching upstream revisions alongside this repository. The build reads those sources and generates the Vita adaptations in its build directory.
 
@@ -28,4 +28,4 @@ bash tools/build_vita.sh build-vita \
 
 The build writes `build-vita/SMBITA.vpk` with the install name **Super Monkey Ball 2** and title ID `SVBL00001`. Set `SMBITA_RELEASE_PROFILE=OFF` for the developer bubble `SMBITA001`.
 
-The downloadable prerelease adds a packaged shader bank and profile-guided optimization. Source builds can compile shaders at runtime using the shader compiler installed on the Vita. To make a profile-guided build, collect a hardware profile with `SMBITA_PGO=GENERATE`, process it with `tools/finish_vita_pgo.py`, and rebuild with `SMBITA_PGO=USE`. To package precompiled shader variants generated locally, set `SMBITA_SHADER_BANK_DIR` to their directory.
+The downloadable 1.0 release adds a packaged shader bank and profile-guided optimization. Source builds can compile shaders at runtime using the shader compiler installed on the Vita. To make a profile-guided build, collect a hardware profile with `SMBITA_PGO=GENERATE`, process it with `tools/finish_vita_pgo.py`, and rebuild with `SMBITA_PGO=USE`. To package precompiled shader variants generated locally, set `SMBITA_SHADER_BANK_DIR` to their directory.

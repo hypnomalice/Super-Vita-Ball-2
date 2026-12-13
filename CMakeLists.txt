@@ -112,10 +112,12 @@ if(VITA)
         target_link_libraries(smbita PRIVATE smbita_sdk)
     endif()
     if(SMBITA_BOOT_GAME)
-        target_sources(smbita PRIVATE src/vita_game_boot.c src/vita_controls.c src/vita_touch.c)
-        target_link_libraries(smbita PRIVATE SceTouch_stub)
+        target_sources(smbita PRIVATE src/vita_game_boot.c src/vita_controls.c src/vita_touch.c src/vita_boot_status.c)
+        target_link_libraries(smbita PRIVATE SceTouch_stub SceDisplay_stub SceCtrl_stub)
         if(SMBITA_USE_GXM)
-            target_sources(smbita PRIVATE src/vita_boot_art.c)
+            target_sources(smbita PRIVATE src/vita_boot_art.c src/vita_boot_loading.c)
+            set_source_files_properties(src/vita_boot_loading.c PROPERTIES
+                INCLUDE_DIRECTORIES "${SMBITA_DECOMP_DIR}/include")
             target_include_directories(smbita PRIVATE "${SMBITA_PC_DIR}/third_party/stb" "${SMBITA_PC_DIR}/include")
         endif()
         set(_livearea_template "${CMAKE_CURRENT_SOURCE_DIR}/packaging/sce_sys/livearea/contents/template.xml")
@@ -136,19 +138,24 @@ if(VITA)
             -Wl,--start-group smbita_game smbita_sdk smbita_gx_core smbita_gx_vitagl smbita_audio smbita_runtime smbita_detmath smbita_stick smbita_assets -Wl,--end-group
             ScePower_stub)
         target_link_options(smbita PRIVATE -Wl,--gc-sections)
+        target_link_options(smbita PRIVATE -Wl,--wrap=draw_ui)
         target_link_options(smbita PRIVATE
             "-Wl,-T,${CMAKE_CURRENT_SOURCE_DIR}/cmake/VitaMetadataGap.ld")
         set_property(TARGET smbita APPEND PROPERTY LINK_DEPENDS
             "${CMAKE_CURRENT_SOURCE_DIR}/cmake/VitaMetadataGap.ld")
         if(SMBITA_USE_GXM)
-            target_sources(smbita PRIVATE src/vita_disc_preload.c src/vita_game_data.c src/vita_render_jobs.c src/vita_dev_menu.c)
-            set_source_files_properties(src/vita_dev_menu.c PROPERTIES
+            target_sources(smbita PRIVATE src/vita_disc_preload.c src/vita_game_data.c src/vita_render_jobs.c src/vita_dev_menu.c src/vita_cheats.c)
+            set_source_files_properties(src/vita_dev_menu.c src/vita_cheats.c PROPERTIES
                 INCLUDE_DIRECTORIES "${SMBITA_DECOMP_DIR}/include")
             target_link_options(smbita PRIVATE
                 -Wl,--wrap=iso_file_read_at -Wl,--wrap=iso_extract_file -Wl,--wrap=decompress_lz -Wl,--wrap=pc_srand
                 -Wl,--wrap=load_disc_queue -Wl,--wrap=load_stage -Wl,--wrap=smd_game_ready_init
+                -Wl,--wrap=smd_sel_ngc_init -Wl,--wrap=smd_author_play_init
+                -Wl,--wrap=smd_game_scenario_init
+                -Wl,--wrap=g_call_maybe_sets_number_of_starting_monkeys
+                -Wl,--wrap=g_maybe_sets_number_of_starting_monkeys -Wl,--wrap=fn_1_16D3E0
                 -Wl,--wrap=mode_tick -Wl,--wrap=polydisp_main
-                -Wl,--wrap=g_draw_bg -Wl,--wrap=g_draw_minimap -Wl,--wrap=draw_ui
+                -Wl,--wrap=g_draw_bg -Wl,--wrap=g_draw_minimap
                 -Wl,--wrap=g_draw_ball_and_ape
                 -Wl,--wrap=pool_tick -Wl,--wrap=tick_events -Wl,--wrap=fn_1_D27E4)
         endif()

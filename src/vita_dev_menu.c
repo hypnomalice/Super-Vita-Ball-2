@@ -5,6 +5,7 @@
 #include "pool.h"
 #include "vita_config.h"
 #include "vita_pgo.h"
+#include "vita_touch_ui.h"
 #include <stdio.h>
 #include <string.h>
 #ifdef __vita__
@@ -13,6 +14,9 @@
 
 #ifndef SMBITA_BENCHMARK_PATH
 #define SMBITA_BENCHMARK_PATH SMBITA_DATA_DIR "/benchmark-checklist.txt"
+#endif
+#ifndef SMBITA_STAGE_SWEEP_PATH
+#define SMBITA_STAGE_SWEEP_PATH SMBITA_DATA_DIR "/all-stage-checklist.txt"
 #endif
 
 extern s32 main_mode,sub_mode,main_mode_request,sub_mode_request;
@@ -55,6 +59,8 @@ enum { BENCHMARK_MANUAL, BENCHMARK_TOUR_OFF, BENCHMARK_TOUR_ON, BENCHMARK_QUICK,
 static char benchmark_status[BENCHMARK_MODES][BENCHMARK_COUNT];
 static unsigned char baseline_sampled[BENCHMARK_COUNT];
 static int benchmark_active=-1,benchmark_loaded,benchmark_error;
+static int completed_pending=-1;
+static unsigned completed_mode;
 int smbita_dev_benchmark_active(void) { return benchmark_active >= 0; }
 static unsigned benchmark_ticks,benchmark_warm,benchmark_elapsed,benchmark_mode,benchmark_tour;
 static DevStage catalog[MAX_STAGES];
@@ -62,6 +68,16 @@ static unsigned first[GROUPS],counts[GROUPS],total,group,row;
 static unsigned previous,held,suppress;
 static int open,pending=-1,packet_test;
 static unsigned stable_play;
+enum { SWEEP_STAGE_IDS=421, SWEEP_PLAY_TICKS=120, SWEEP_TIMEOUT_MS=30000 };
+enum { SWEEP_RUNNING='R', SWEEP_PASS='D', SWEEP_TIMEOUT='T', SWEEP_BARRIER='B',
+       SWEEP_RENDER='E', SWEEP_PAUSED='I', SWEEP_INCOMPLETE='X', SWEEP_RESET='N' };
+static unsigned sweep_indices[MAX_STAGES], sweep_count;
+static char sweep_status[SWEEP_STAGE_IDS];
+static int sweep_active=-1, sweep_loaded, sweep_save_failed;
+static unsigned sweep_ticks, sweep_errors;
+static uint64_t sweep_started, sweep_ready_ms, sweep_play_ms;
+extern uint64_t platform_get_ticks_ms(void);
+extern unsigned smbita_gx_errors(void) __attribute__((weak));
 extern void smbita_frame_log_submit(const char *,size_t) __attribute__((weak));
 extern void smbita_frame_log_wake_writer(void) __attribute__((weak));
 extern int smbita_gxm_set_native_packets(int) __attribute__((weak));
@@ -88,6 +104,14 @@ static void init_catalog(void) {
    for(int s=0;s<get_world_stage_count(world) && total<MAX_STAGES;++s) {
     catalog[total++]=(DevStage){get_story_mode_stage_id(world,s),1,0,world,s,0};++counts[g];
    }
+  }
+ }
+ unsigned char seen[SWEEP_STAGE_IDS]={0};
+ for(unsigned i=0;i<total;++i) {
+  const unsigned id=(unsigned)catalog[i].id;
+  if(id && id<SWEEP_STAGE_IDS && !seen[id]) {
+   seen[id]=1;
+   sweep_indices[sweep_count++]=i;
   }
  }
 }
@@ -144,18 +168,15 @@ static void benchmark_restore(void) {
  fclose(file);
 }
 
-static int benchmark_append(unsigned mode,int stage,char state) {
- /* A leading newline isolates a torn record left by a hard shutdown. */
- char record[24];
- int length=snprintf(record,sizeof record,"\nv2 %u %d %c\n",mode,stage,state);
+static int append_checklist(const char *path,const char *record,int length) {
 #ifdef __vita__
- SceUID file=sceIoOpen(SMBITA_BENCHMARK_PATH,SCE_O_WRONLY|SCE_O_APPEND|SCE_O_CREAT,0666);
+ SceUID file=sceIoOpen(path,SCE_O_WRONLY|SCE_O_APPEND|SCE_O_CREAT,0666);
  if(file<0)return 0;
  int synced=sceIoWrite(file,record,length)==length && sceIoSyncByFd(file,0)>=0;
  int closed=sceIoClose(file)>=0;
  if(!synced || !closed)return 0;
 #else
- FILE *file=fopen(SMBITA_BENCHMARK_PATH,"a");
+ FILE *file=fopen(path,"a");
  if(!file)return 0;
  int written=fwrite(record,1,(size_t)length,file)==(size_t)length;
  int closed=fclose(file)==0;
@@ -164,11 +185,32 @@ static int benchmark_append(unsigned mode,int stage,char state) {
  return 1;
 }
 
+static int benchmark_append(unsigned mode,int stage,char state) {
+ /* A leading newline isolates a torn record left by a hard shutdown. */
+ char record[24];
+ const int length=snprintf(record,sizeof record,"\nv2 %u %d %c\n",mode,stage,state);
+ return length>0 && (size_t)length<sizeof record && append_checklist(SMBITA_BENCHMARK_PATH,record,length);
+}
+
 static int benchmark_save(int index,char state) {
- if(!benchmark_append(benchmark_mode,benchmark_stages[index].id,state))return 0;
+ if(state==BENCHMARK_DONE && main_mode==2 && sub_mode==0x33) {
+  completed_pending=index;
+  completed_mode=benchmark_mode;
+ } else if(!benchmark_append(benchmark_mode,benchmark_stages[index].id,state))return 0;
  benchmark_status[benchmark_mode][index]=state;
  if(benchmark_mode==BENCHMARK_MANUAL && state==BENCHMARK_DONE)baseline_sampled[index]=1;
  return 1;
+}
+
+void smbita_dev_benchmark_flush(void) {
+ if(completed_pending<0)return;
+ const int index=completed_pending;
+ completed_pending=-1;
+ if(benchmark_append(completed_mode,benchmark_stages[index].id,BENCHMARK_DONE))return;
+ benchmark_status[completed_mode][index]=BENCHMARK_INTERRUPTED;
+ if(completed_mode==BENCHMARK_MANUAL)baseline_sampled[index]=0;
+ benchmark_error=1;
+ benchmark_tour=0;
 }
 
 static void benchmark_end(char state) {
@@ -252,6 +294,117 @@ static void benchmark_start_fresh(unsigned mode) {
  if(benchmark_active>=0)benchmark_tour=mode;
 }
 
+static unsigned sweep_gxm_errors(void) {
+ return smbita_gx_errors?smbita_gx_errors():0;
+}
+
+static int sweep_record(unsigned stage,char state,uint64_t elapsed) {
+ char record[112];
+ const int length=snprintf(record,sizeof record,"\nAS1 %u %c %llu %llu %llu %u %u\n",stage,state,
+     (unsigned long long)elapsed,(unsigned long long)sweep_ready_ms,(unsigned long long)sweep_play_ms,
+     sweep_ticks,stage && state!=SWEEP_RUNNING?sweep_gxm_errors()-sweep_errors:0);
+ if(length<=0 || (size_t)length>=sizeof record || !append_checklist(SMBITA_STAGE_SWEEP_PATH,record,length)) {
+  sweep_save_failed=1;
+  return 0;
+ }
+ if(stage) sweep_status[stage]=state;
+ if(smbita_frame_log_submit && stage) {
+  char line[108];
+  const int n=snprintf(line,sizeof line,"GXM stage_sweep stage_id=%u status=%c elapsed_ms=%llu play_ticks=%u",
+                      stage,state,(unsigned long long)elapsed,sweep_ticks);
+  if(n>0 && (size_t)n<sizeof line) smbita_frame_log_submit(line,(size_t)n);
+ }
+ return 1;
+}
+
+static void sweep_restore(void) {
+ if(sweep_loaded)return;
+ sweep_loaded=1;
+ FILE *file=fopen(SMBITA_STAGE_SWEEP_PATH,"r");
+ if(!file)return;
+ char line[112];
+ while(fgets(line,sizeof line,file)) {
+  unsigned id,ticks,errors;
+  unsigned long long elapsed,ready,play;
+  char state,end;
+  if(sscanf(line,"AS1 %u %c %llu %llu %llu %u %u%c",&id,&state,&elapsed,&ready,&play,&ticks,&errors,&end)!=8 ||
+     end!='\n' || id>=SWEEP_STAGE_IDS) continue;
+  if(!id && state==SWEEP_RESET) memset(sweep_status,0,sizeof sweep_status);
+  if(id && strchr("RDTBEIX",state)) sweep_status[id]=state;
+ }
+ fclose(file);
+}
+
+static int sweep_next(void) {
+ for(unsigned i=0;i<sweep_count;++i) {
+  const char state=sweep_status[catalog[sweep_indices[i]].id];
+  if(!state || state==SWEEP_PAUSED)return (int)i;
+ }
+ return -1;
+}
+
+static void sweep_select(int index) {
+ const unsigned entry=sweep_indices[index];
+ sweep_ticks=0;
+ sweep_started=platform_get_ticks_ms();
+ sweep_ready_ms=sweep_play_ms=0;
+ sweep_errors=sweep_gxm_errors();
+ if(!sweep_record(catalog[entry].id,SWEEP_RUNNING,0))return;
+ sweep_active=index;
+ select_stage(entry);
+}
+
+static void sweep_start(void) {
+ sweep_restore();
+ sweep_save_failed=0;
+ /* A start record without a result can come from a crash or exiting the app. */
+ for(unsigned i=0;i<sweep_count;++i) {
+  const unsigned id=catalog[sweep_indices[i]].id;
+  if(sweep_status[id]==SWEEP_RUNNING && !sweep_record(id,SWEEP_INCOMPLETE,0))return;
+ }
+ int index=sweep_next();
+ if(index<0) {
+  if(!sweep_count || !sweep_record(0,SWEEP_RESET,0))return;
+  memset(sweep_status,0,sizeof sweep_status);
+  index=sweep_next();
+ }
+ benchmark_tour=0;
+ benchmark_end(BENCHMARK_INTERRUPTED);
+ sweep_select(index);
+}
+
+static void sweep_stop(char state,uint64_t elapsed) {
+ const unsigned id=catalog[sweep_indices[sweep_active]].id;
+ sweep_record(id,state,elapsed);
+ sweep_active=-1;
+ pending=-1;
+ open=available();
+ suppress=1;
+}
+
+static void sweep_tick(void) {
+ if(sweep_active<0)return;
+ const unsigned id=catalog[sweep_indices[sweep_active]].id;
+ const uint64_t elapsed=platform_get_ticks_ms()-sweep_started;
+ if(elapsed>=SWEEP_TIMEOUT_MS) {
+  sweep_stop(SWEEP_TIMEOUT,elapsed);
+  return;
+ }
+ if(pending>=0 || main_mode!=2 || (unsigned)current_stage_id!=id)return;
+ if(!sweep_ready_ms && (sub_mode==0x31 || sub_mode==0x32)) sweep_ready_ms=elapsed?elapsed:1;
+ if(!sweep_ready_ms || sub_mode!=0x33 || !available()) {
+  sweep_ticks=0;
+  sweep_play_ms=0;
+  return;
+ }
+ if(!sweep_ticks) sweep_play_ms=elapsed;
+ if(++sweep_ticks<SWEEP_PLAY_TICKS)return;
+ const char verdict=sweep_gxm_errors()==sweep_errors?SWEEP_PASS:SWEEP_RENDER;
+ sweep_stop(verdict,elapsed);
+ const int next=sweep_next();
+ if(!sweep_save_failed && next>=0) sweep_select(next);
+}
+
 static void test_select(void) {
  if(row==TEST_ROWS-1) {
   if(benchmark_active>=0)return;
@@ -285,7 +438,10 @@ void smbita_dev_menu_input(SmbitaPadSample *s) {
  const unsigned chord=SMB_PAD_L|SMB_PAD_START;
  const int enabled=!smbita_dev_menu_enabled || smbita_dev_menu_enabled();
  const int toggle=enabled && (buttons&chord)==chord && (edge&chord) && (open || available());
- if(toggle && pending<0) {
+ if(sweep_active>=0 && ((edge&SMB_PAD_CIRCLE) || (enabled && (buttons&chord)==chord && (edge&chord)))) {
+  sweep_stop(SWEEP_PAUSED,platform_get_ticks_ms()-sweep_started);
+ } else if(toggle && pending<0) {
+  if(!open)smbita_dev_benchmark_flush();
   if(benchmark_tour) {
    benchmark_tour=0;
    benchmark_end(BENCHMARK_INTERRUPTED);
@@ -293,6 +449,7 @@ void smbita_dev_menu_input(SmbitaPadSample *s) {
   init_catalog();open=!open;suppress=1;
  } else if(open) {
   unsigned repeat=edge;
+  const int tapped=smbita_touch_ui_select(SMBITA_TOUCH_DEV);
   if(held>20 && !(held%4))repeat|=buttons&(SMB_PAD_UP|SMB_PAD_DOWN|SMB_PAD_LEFT|SMB_PAD_RIGHT);
   if(repeat&SMB_PAD_LEFT){group=(group+MENU_GROUPS-1)%MENU_GROUPS;row=0;}
   if(repeat&SMB_PAD_RIGHT){group=(group+1)%MENU_GROUPS;row=0;}
@@ -303,25 +460,33 @@ void smbita_dev_menu_input(SmbitaPadSample *s) {
    benchmark_restore();
    if(repeat&SMB_PAD_UP)row=(row+TEST_ROWS-1)%TEST_ROWS;
    if(repeat&SMB_PAD_DOWN)row=(row+1)%TEST_ROWS;
-   if(edge&SMB_PAD_SQUARE)benchmark_start_fresh(BENCHMARK_QUICK);
+   if(edge&SMB_PAD_SELECT)sweep_start();
+   else if(edge&SMB_PAD_SQUARE)benchmark_start_fresh(BENCHMARK_QUICK);
+   else if(tapped>=0 && tapped<TEST_ROWS) { row=(unsigned)tapped;test_select(); }
    else if(edge&SMB_PAD_CROSS)test_select();
   } else if(counts[group]) {
    if(repeat&SMB_PAD_UP)row=(row+counts[group]-1)%counts[group];
    if(repeat&SMB_PAD_DOWN)row=(row+1)%counts[group];
-   if((edge&SMB_PAD_CROSS) && catalog[first[group]+row].id!=LAVA_STAGE) {
+   const int tapped_row=tapped>=0 && (unsigned)tapped<counts[group];
+   if(tapped_row)row=(unsigned)tapped;
+   if((tapped_row || (edge&SMB_PAD_CROSS)) && catalog[first[group]+row].id!=LAVA_STAGE) {
     benchmark_end(BENCHMARK_INTERRUPTED);
     select_stage(first[group]+row);
    }
   }
   if(edge&SMB_PAD_CIRCLE){open=0;suppress=1;}
  }
- if(open || was_open || pending>=0 || suppress) {
+ if(open || was_open || pending>=0 || sweep_active>=0 || suppress) {
   s->buttons=0;s->lx=s->ly=s->rx=s->ry=128;
   if(!buttons && !open && pending<0)suppress=0;
  }
 }
 
 void smbita_dev_menu_tick(void) {
+ /* Keep the synchronous journal write out of TIMEOVER, GOAL and retries.
+  * Opening the picker, selecting a stage and a clean exit also flush it.
+  * The all-stage crash recovery journal has independent durable writes. */
+ if(open || pending>=0 || main_mode!=2)smbita_dev_benchmark_flush();
  if(stage_one_play() && pending<0) {
   if(!open && stable_play<TEST_STABLE_TICKS)++stable_play;
  } else {
@@ -360,17 +525,21 @@ void smbita_dev_menu_tick(void) {
    if(benchmark_active<0)benchmark_tour=0;
   }
  }
+ sweep_tick();
  if(pending<0 || fn_1_D36C8() || main_mode_request!=-1 || sub_mode_request!=-1)return;
+ smbita_dev_benchmark_flush();
  if(smbita_gxm_dev_stage_barrier) {
   int ready=smbita_gxm_dev_stage_barrier();
   if(ready<0) {
    test_log("barrier_failed",catalog[pending].id);
    pending=-1;
    benchmark_end(BENCHMARK_INTERRUPTED);
+   if(sweep_active>=0) sweep_stop(SWEEP_BARRIER,platform_get_ticks_ms()-sweep_started);
   }
   if(ready<=0)return;
  }
  DevStage d=catalog[pending];pending=-1;
+ if(sweep_active>=0)sweep_errors=sweep_gxm_errors();
  test_log("stage_request",d.id);
  if(benchmark_active>=0)benchmark_log("load",benchmark_active);
  /* Match menu_practice_start: one player, native practice course and events.
@@ -399,13 +568,20 @@ void smbita_dev_menu_tick(void) {
 }
 
 void smbita_dev_menu_draw(void) {
- if(!open)return;
+ if(!open && sweep_active<0)return;
  /* Called inside native draw_ui after sprites/cards, before its projection
   * restore. Submit immediately rather than filling its 640-request queue. */
  int previous_mode=g_smth_with_sprite_draw_reqs_widescreen;
  g_smth_with_sprite_draw_reqs_widescreen=4;
  g_some_sprite_reset_gx_state_func();
  textdraw_reset();textdraw_set_font(0);textdraw_set_scale(0.65f,0.65f);textdraw_set_border();
+ if(!open) {
+  textdraw_set_pos(32,78);textdraw_set_mul_color(0xFFFFFFFF);
+  textdraw_printf("All-stage check %u/%u   Stage %03d   Circle: stop",
+                 (unsigned)sweep_active+1,sweep_count,catalog[sweep_indices[sweep_active]].id);
+  textdraw_reset();g_smth_with_sprite_draw_reqs_widescreen=previous_mode;
+  return;
+ }
  textdraw_set_pos(32,28);textdraw_set_mul_color(0xFFFFFFFF);
  textdraw_printf("SMBITA STAGE DEVELOPER MENU");
  textdraw_set_pos(32,54);textdraw_printf("Left/Right: group   Up/Down: stage");
@@ -417,6 +593,7 @@ void smbita_dev_menu_draw(void) {
   unsigned start=(row/10)*10,end=start+10;
   if(end>TEST_ROWS)end=TEST_ROWS;
   for(unsigned i=start;i<end;++i) {
+   smbita_touch_ui_area(SMBITA_TOUCH_DEV,i,248,145+(i-start)*25,424,24,-1);
    textdraw_set_pos(40,138+(i-start)*25);textdraw_set_mul_color(i==row?0x00FFFF40:0x00FFFFFF);
    const char *cursor=i==row?">":" ";
    if(!i) {
@@ -446,11 +623,24 @@ void smbita_dev_menu_draw(void) {
    textdraw_printf("Sampling %03d  %u/%u",benchmark_stages[benchmark_active].id,
                    benchmark_ticks,BENCHMARK_PLAY_TICKS);
   else textdraw_printf("Square: Jungle, Water, Lava benchmark");
+  sweep_restore();
+  unsigned checked=0, issues=0;
+  for(unsigned i=0;i<sweep_count;++i) {
+   const char state=sweep_status[catalog[sweep_indices[i]].id];
+   if(state && state!=SWEEP_PAUSED) {
+    ++checked;
+    if(state!=SWEEP_PASS)++issues;
+   }
+  }
+  textdraw_set_pos(32,454);
+  if(sweep_save_failed)textdraw_printf("All-stage check could not save");
+  else textdraw_printf("Select: All-stage check  %u/%u  Issues: %u",checked,sweep_count,issues);
  } else {
   textdraw_set_pos(32,108);textdraw_printf("%s (%u stages)",labels[group],counts[group]);
   unsigned start=(row/10)*10,end=start+10;if(end>counts[group])end=counts[group];
   for(unsigned i=start;i<end;++i) {
    const DevStage *d=catalog+first[group]+i;
+   smbita_touch_ui_area(SMBITA_TOUCH_DEV,i,248,145+(i-start)*25,424,24,-1);
    textdraw_set_pos(40,138+(i-start)*25);textdraw_set_mul_color(i==row?0x00FFFF40:0x00FFFFFF);
    textdraw_printf("%s %2u   Stage ID %03d%s",i==row?">":" ",i+1,d->id,
                    d->id==LAVA_STAGE?" [use checklist]":"");

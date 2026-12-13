@@ -17,10 +17,11 @@ extern float *smbita_gxm_rt_deform_reserve(unsigned, unsigned) __attribute__((we
 extern int smbita_gxm_rt_model(const void *const *, unsigned, const float[3], unsigned,
                                int, unsigned, int) __attribute__((weak));
 extern int smbita_gxm_rt_ordered_model(const void *const *, unsigned, const float[3], unsigned,
-                                       int, unsigned, int, float, const float *, const float *) __attribute__((weak));
+                                       int, unsigned, int, float, const float *, const float *,
+                                       unsigned, const float *) __attribute__((weak));
 extern int smbita_gxm_rt_variants_enabled(void) __attribute__((weak));
 extern int smbita_gxm_rt_shape(const void *, const float[3], unsigned, int, unsigned,
-                               int, const float *, float, const float *, const float *, unsigned, const float *, void (*)(unsigned)) __attribute__((weak));
+                               int, const float *, float, const float *, const float *, unsigned, const float *, void (*)(unsigned), unsigned) __attribute__((weak));
 extern void smbita_gxm_zgx_invalidate(void) __attribute__((weak));
 extern void smbita_gxm_zgx_capture_begin(const void *, const float[3], unsigned, int, unsigned, int, float) __attribute__((weak));
 extern void smbita_gxm_zgx_deform_capture_begin(const void *, const float[3], unsigned, int, unsigned, int, float) __attribute__((weak));

@@ -5,6 +5,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __vita__
+#include <psp2/io/dirent.h>
+#endif
 
 typedef struct {
     unsigned char *data;
@@ -15,6 +18,34 @@ typedef struct {
 static TextureBank startup_bank, stage_bank;
 static unsigned texture_stage;
 unsigned smbita_texture_cache_hits,smbita_texture_cache_misses,smbita_texture_cache_bytes;
+#ifdef __vita__
+static int stage_dir_scanned;
+static unsigned char stage_bank_present[1000];
+
+static void scan_stage_texture_banks(void) {
+    memset(stage_bank_present, 0, sizeof stage_bank_present);
+    SceUID dfd = sceIoDopen(SMBITA_DATA_DIR);
+    if (dfd >= 0) {
+        SceIoDirent ent;
+        memset(&ent, 0, sizeof ent);
+        while (sceIoDread(dfd, &ent) > 0) {
+            const char *n = ent.d_name;
+            if (n[0] == 't' && n[1] == 'e' && n[2] == 'x' && n[3] == '-' &&
+                n[4] >= '0' && n[4] <= '9' && n[5] >= '0' && n[5] <= '9' &&
+                n[6] >= '0' && n[6] <= '9' &&
+                n[7] == '.' && n[8] == 'g' && n[9] == 't' && n[10] == 'c' && n[11] == '\0') {
+                unsigned s = (unsigned)(n[4] - '0') * 100u +
+                             (unsigned)(n[5] - '0') * 10u +
+                             (unsigned)(n[6] - '0');
+                if (s && s < 1000u) stage_bank_present[s] = 1;
+            }
+            memset(&ent, 0, sizeof ent);
+        }
+        sceIoDclose(dfd);
+    }
+    stage_dir_scanned = 1;
+}
+#endif
 
 size_t smbita_texture_source_bytes(unsigned w,unsigned h,unsigned fmt) {
     if(!w || !h || w>4096 || h>4096 || (fmt>6 && fmt!=14)) return 0;
@@ -71,11 +102,17 @@ void smbita_texture_cache_stop(void) {
     clear_bank(&stage_bank);
     texture_stage = 0;
     smbita_texture_cache_bytes = 0;
+#ifdef __vita__
+    stage_dir_scanned = 0;
+#endif
 }
 
 void smbita_texture_cache_start(const char *path) {
     smbita_texture_cache_stop();
     load_bank(&startup_bank, path, SMBITA_TEXTURE_CACHE_LIMIT);
+#ifdef __vita__
+    scan_stage_texture_banks();
+#endif
     smbita_texture_cache_bytes = startup_bank.bytes;
 }
 
@@ -84,6 +121,13 @@ void smbita_texture_cache_stage(unsigned stage) {
     texture_stage = stage;
     clear_bank(&stage_bank);
     if (stage && stage <= 999) {
+#ifdef __vita__
+        if (!stage_dir_scanned) scan_stage_texture_banks();
+        if (!stage_bank_present[stage]) {
+            smbita_texture_cache_bytes = startup_bank.bytes;
+            return;
+        }
+#endif
         char path[80];
         snprintf(path, sizeof path, SMBITA_DATA_DIR "/tex-%03u.gtc", stage);
         load_bank(&stage_bank, path, SMBITA_STAGE_TEXTURE_CACHE_LIMIT);

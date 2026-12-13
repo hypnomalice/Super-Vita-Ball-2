@@ -20,6 +20,7 @@ void smbita_disc_cache_story_begin(void);
 bool smbita_disc_cache_available(struct ISOArchive *archive,int index,uint32_t size);
 bool smbita_disc_cache_copy(struct ISOArchive *archive, int index, uint32_t offset,
                             uint32_t length, void *dest);
+void smbita_disc_stream_header(struct ISOArchive *archive, int index, const void *header);
 unsigned smbita_disc_cache_ready_bytes(void);
 bool smbita_disc_preload_submit(struct ISOArchive *archive, int index, uint32_t offset,
                               uint32_t length, void *dest, struct DiscFileInfo *file,

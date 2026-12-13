@@ -87,6 +87,7 @@ static ZeroGxEntry *zgx_find(const void *shape,int depth,unsigned mode,uint8_t f
              "zgx_model_alloc", "zgx_draws_mergeable", "zgx_merge_run_end",
              "smbita_gxm_zgx_model_try_build")
     code += "\n".join(function(zgx_source, name) for name in names)
+    code += "\n" + function(CORE, "smbita_gx_zgx_matrix_mask")
     code += "\n" + function(CORE, "smbita_gx_zgx_texmtx2_mask")
     owner = (ROOT / "src/gx_scene_packets.h").read_text()
     code += r"""
@@ -98,11 +99,29 @@ static void smbita_scene_cache_invalidate(void) {++invalidations;}
                   owner.index("enum { SCENE_MODELS")]
     code += owner[owner.index("static const struct GMAModel *s_scene_loaded"):
                   owner.index("void smbita_scene_cache_invalidate(void) {")]
+    threaded = (ROOT / 'src/gx_gxm_thread.inc').read_text()
+    code += threaded[threaded.index('enum { RT_ZGX_WAYS'):threaded.index('static inline unsigned rt_zgx_slot')]
+    code += function(threaded, 'rt_zgx_slot')
     code += r"""
 int main(void) {
+    for (unsigned base = 0; base < ZGX_SLOTS; base += RT_ZGX_WAYS) {
+        for (unsigned shape = 0; shape < 128; ++shape) {
+            unsigned seen[RT_ZGX_WAYS*2];
+            for (unsigned probe = 0; probe < RT_ZGX_WAYS*2; ++probe) {
+                unsigned slot = rt_zgx_slot(base, probe, (const void *)(uintptr_t)(4u * shape));
+                assert(slot < ZGX_SLOTS);
+                if (probe < RT_ZGX_WAYS) assert(slot == base+probe);
+                for (unsigned j = 0; j < probe; ++j) assert(seen[j] != slot);
+                seen[probe] = slot;
+            }
+        }
+    }
     GxCore gx={.current_tex_coord_gen={60,36,30,36,36}};
     assert(!smbita_gx_zgx_texmtx2_mask());
     g_core=&gx;
+    assert(smbita_gx_zgx_texmtx2_mask()==10);
+    gx.current_tex_coord_gen[2]=45;
+    assert(smbita_gx_zgx_matrix_mask(45)==4);
     assert(smbita_gx_zgx_texmtx2_mask()==10);
     float scroll[16]={1};
     ZeroGxDraw a={.prim=GXD_TRIANGLES,.nverts=3,.texmtx_mask=15,.scroll_texmtx_mask=10};

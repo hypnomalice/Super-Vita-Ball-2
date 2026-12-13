@@ -13,6 +13,11 @@ typedef struct {
     uint8_t lx,ly,rx,ry;
     int connected;
 } SmbitaPadSample;
+typedef enum {
+    SMBITA_FEEL_VITA, SMBITA_FEEL_VITA_SOFT, SMBITA_FEEL_GC, SMBITA_FEEL_COUNT
+} SmbitaStickFeel;
+void smbita_map_steering_stick(SmbitaStickFeel feel, float x, float y, int8_t *out_x, int8_t *out_y);
+void smbita_input_live_stick(float *raw_x, float *raw_y, int *out_x, int *out_y);
 void smbita_input_sample(const SmbitaPadSample *sample);
 void input_init(void);
 void input_shutdown(void);

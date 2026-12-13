@@ -115,7 +115,7 @@ static void render(struct GMAModel *model,u8 *p,u8 *end,int color) {
     assert(game.vertex_buffer==live && !s_dl_capture_chunk && !s_dl_ext_verts);
 }
 int main(void){
-    static u8 list[524288], large[524288];
+    static u8 list[524288], large[786432];
     static float expected[120000*16];
     struct GMAModel model = {1};
     game.vertex_buffer=live;
@@ -156,6 +156,17 @@ int main(void){
     render(&model,list,end,0);assert(draws==9 && resident==0 && arena_used==before);
     end=emit(list,0x90,3,0,0);*end++=0xff;
     render(&model,list,end,0);assert(draws==1 && resident==0 && arena_used==before);
+    ++generation; arena_used=0;
+    end=emit(large,0x90,46332,0,0);
+    assert(end-large > 524288 && end-large < 786432);
+    struct GMAModel unregistered = {0};
+    render(&unregistered,large,end,0);
+    assert(resident==0 && arena_used==0);
+    memcpy(expected,trace,vertices*64u);
+    render(&model,large,end,0);
+    assert(resident==0 && arena_used==46332);
+    render(&model,large,end,0);
+    assert(resident==1 && vertices==46332 && !memcmp(expected,trace,vertices*64u));
     puts("Display lists: ordered multi-chunk replay, identity colour, 65536 vertices, owner and GPU generations, budget and malformed fallbacks passed");
 }
 '''

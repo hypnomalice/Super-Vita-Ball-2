@@ -16,8 +16,8 @@ def main():
     ap.add_argument('--out', type=Path, required=True)
     args = ap.parse_args()
     sites = []
-    for name, count in (('memcard_mkb2', 3), ('perf', 1), ('render', 1)):
-        source = args.decomp_dir / f'src/main_loop/{name}.c'
+    for rel, count in (('main_loop/memcard_mkb2', 3), ('main_loop/perf', 1), ('main_loop/render', 1), ('sel_ngc/sel_ngc_option', 1)):
+        source = args.decomp_dir / f'src/{rel}.c'
         data = source.read_bytes()
         output = adapt(data, count)
         assert b'0x800000F8' not in output

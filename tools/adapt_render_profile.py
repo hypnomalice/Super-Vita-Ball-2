@@ -174,6 +174,24 @@ def adapt_shadow_receivers(source):
     body = body.replace('    rcv = *receive;', '''    rcv = *receive;
     const int tight = rcv.modelType == 6 && smbita_platform_main_view && smbita_shadow_tight_enabled();
     SmbitaShadowBounds receiver_bounds[4];''', 1)
+    # A receiver must pass both the axial and radial tests. Their squared
+    # sum bounds the distance before normalizing the light direction.
+    origin = '        mtxa_rigid_inv_tf_point(&req->viewPos, &viewPos);'
+    assert body.count(origin) == 1
+    body = body.replace(origin, origin + '''
+        delta.x = center.x - viewPos.x;
+        delta.y = center.y - viewPos.y;
+        delta.z = center.z - viewPos.z;
+        float distance_sq = mathutil_vec_sq_len(&delta);
+        r = req->radius + req->tanHalf * len;
+        const float extent = len + radius;
+        const float radial = r + radius;
+        const float limit = extent * extent + radial * radial;
+        if (len >= 0 && radius >= 0 && distance_sq > limit + (limit + 1.0f) * 1e-5f)
+            continue;''', 1)
+    test = '        r = req->radius + req->tanHalf * len;\n        if (mathutil_vec_sq_len(&delta) - d * d'
+    assert body.count(test) == 1
+    body = body.replace(test, '        if (distance_sq - d * d', 1)
     body = body.replace('        if (!started)', '''        Mtx tex_matrix, ramp_matrix;
         mtxa_push();
         mtxa_mult_left(req->texMtx);
@@ -302,6 +320,8 @@ def adapt_events(source):
 def adapt_stage_pose(source):
     start, _, end = function_span(source, 'g_advance_stage_animation')
     body = source[start:end]
+    assert body.count('evaluate_stagedef_keyframe(') == 6
+    body = body.replace('evaluate_stagedef_keyframe(', 'stage_curve_value(')
     first = '    int i;\n'
     if body.count(first) != 1:
         raise ValueError('Review stage animation control')
@@ -314,7 +334,7 @@ def adapt_stage_pose(source):
             stage_pose_update(ig, coll, (unsigned)i);
         else {
 ''' + ''.join('    ' + line for line in original.splitlines(True)) + '        }\n' + body[stop_pose:]
-    source = source[:start] + '#include "vita_stage_pose.inc"\n' + body + source[end:]
+    source = source[:start] + '#include "vita_stage_pose.inc"\n#include "vita_stage_curve.inc"\n' + body + source[end:]
     start, brace, end = function_span(source, 'init_itemgroups')
     body = source[brace:end]
     marker = '\n    for (i = 0; i < stagedef->itemGroupCount;'

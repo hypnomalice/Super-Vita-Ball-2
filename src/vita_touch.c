@@ -1,5 +1,6 @@
 #include "vita_controls.h"
 #include "vita_dev_menu.h"
+#include "vita_touch_ui.h"
 
 #include <psp2/touch.h>
 
@@ -13,8 +14,59 @@ typedef struct {
 
 static TouchContact panels[SCE_TOUCH_PORT_MAX_NUM];
 static unsigned menu_tap;
+typedef struct { float left, top, right, bottom; int menu, item; } TouchArea;
+static TouchArea areas[128];
+static unsigned area_count;
+static int selected_menu = -1, selected_item;
 extern int32_t main_mode, sub_mode;
+extern int smbita_dev_menu_paused(void) __attribute__((weak));
 
+void smbita_touch_ui_begin(void)
+{
+    area_count = 0;
+    selected_menu = -1;
+}
+
+void smbita_touch_ui_area(int menu, int item, float x, float y, float width, float height,
+                         int widescreen_pivot)
+{
+    if (area_count == sizeof areas / sizeof *areas || width <= 0 || height <= 0) return;
+    if (widescreen_pivot >= 0) {
+        x = widescreen_pivot + (x - widescreen_pivot) * 0.75f;
+        width *= 0.75f;
+    }
+    areas[area_count++] = (TouchArea){
+        (x - width * 0.5f) * 1.5f, (y - height * 0.5f) * (544.0f / 480.0f),
+        (x + width * 0.5f) * 1.5f, (y + height * 0.5f) * (544.0f / 480.0f), menu, item
+    };
+}
+
+int smbita_touch_ui_select(int menu)
+{
+    if (menu != selected_menu) return -1;
+    selected_menu = -1;
+    return selected_item;
+}
+
+static unsigned tap_at(int x, int y)
+{
+    if (main_mode == 0 && sub_mode == 20) return SMB_PAD_START;
+    for (unsigned i = area_count; i > 0; --i) {
+        const TouchArea *area = &areas[i - 1];
+        if (x >= area->left && x < area->right && y >= area->top && y < area->bottom) {
+            selected_menu = area->menu;
+            selected_item = area->item;
+            return 0;
+        }
+    }
+    /* Native lists put their Cancel prompt on the bottom right. */
+    return main_mode == 1 && x >= 722 && x < 846 && y >= 486 && y < 526 ? SMB_PAD_CIRCLE : 0;
+}
+
+unsigned smbita_touch_ui_test_tap(int x, int y)
+{
+    return x >= 0 && x < 960 && y >= 0 && y < 544 ? tap_at(x, y) : 0;
+}
 static int screen_coordinate(int value, int start, int end, int extent)
 {
     int position = (value - start) * extent / (end - start);
@@ -36,7 +88,7 @@ static unsigned menu_gesture(const TouchContact *contact)
     const unsigned ax = dx < 0 ? -dx : dx;
     const unsigned ay = dy < 0 ? -dy : dy;
     if (ax < 20 && ay < 20)
-        return SMB_PAD_CROSS;
+        return tap_at(contact->x, contact->y);
     if (ax < 40 && ay < 40)
         return 0;
     if (contact->start_x < 28 && dx > 65 && ax > ay)
@@ -105,12 +157,13 @@ static void touch_sample(unsigned port, int context)
 
 void smbita_controls_touch(SmbitaPadSample *sample)
 {
-    const int dev_menu = smbita_dev_menu_paused();
+    const int dev_menu = smbita_dev_menu_paused && smbita_dev_menu_paused();
     const int playing = !dev_menu && smbita_gameplay_input_active();
     const int front = playing ? (smbita_option_enabled(SMBITA_FRONT_TOUCH) ? TOUCH_PLAY : TOUCH_OFF) :
         (dev_menu || smbita_menu_input_active() ? TOUCH_MENU : TOUCH_OFF);
     const int back = playing && smbita_option_enabled(SMBITA_BACK_TOUCH) ? TOUCH_PLAY : TOUCH_OFF;
     menu_tap = 0;
+    selected_menu = -1;
     touch_sample(SCE_TOUCH_PORT_FRONT, front);
     touch_sample(SCE_TOUCH_PORT_BACK, back);
     if (menu_tap && !sample->buttons) {

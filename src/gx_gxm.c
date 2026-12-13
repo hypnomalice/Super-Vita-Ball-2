@@ -14,7 +14,7 @@ typedef struct GxmTexture GxmTexture;
 #include "gx_gxm_thread_state.h"
 #pragma weak smbita_game_data_bytes
 #pragma weak smbita_render_job_hits
-
+extern int smbita_present_shader_loading(uint32_t *pixels, unsigned pitch) __attribute__((weak));
 int smbita_fidelity_scene_enabled;
 int smbita_gear_packet_mode;
 int smbita_prepared_gma_stage;
@@ -1386,7 +1386,7 @@ static SceGxmFragmentProgram *get_blended_frag(FragEntry *fe, const VertEntry *v
 /* ---- GxGpu interface ---- */
 static void gxm_shutdown(void);
 
-static bool gxm_init(int width, int height, bool vsync, int msaa) {
+__attribute__((no_profile_instrument_function)) static bool gxm_init(int width, int height, bool vsync, int msaa) {
     if (width != (int)FB_W || height != (int)FB_H || msaa) { gxm_fail("resolution/msaa", -1); return false; }
     native_packets_enabled = 0;
     dev_stage_barrier = 0;
@@ -1694,12 +1694,12 @@ static bool gxm_init(int width, int height, bool vsync, int msaa) {
     }
     gxm.tex_blocks = calloc(1, sizeof(TexBlock));
     gxm.tex_blocks->offset = 0; gxm.tex_blocks->size = gxm.tex_heap.size; gxm.tex_blocks->used = 0;
-
+    if (smbita_present_shader_loading)
+        fprintf(log, "GXM shader loading screen result=%d\n", smbita_present_shader_loading(gxm.fb_mem[FB_COUNT - 1u].ptr, FB_STRIDE));
     init_builtin_shaders();
     background_init_without_showing_test(log);
-    /* Start all display buffers clear after the offscreen diagnostics.
-     * The launch splash and first game frame own these surfaces. */
-    for (unsigned i = 0; i < FB_COUNT; ++i)
+    /* Preserve the warmup image until the splash takes over scanout. */
+    for (unsigned i = 0; i + 1u < FB_COUNT; ++i)
         memset(gxm.fb_mem[i].ptr, 0, FB_STRIDE * FB_H * 4u);
 
     gxm.vp_x = 0; gxm.vp_y = 0; gxm.vp_w = (int)FB_W; gxm.vp_h = (int)FB_H;

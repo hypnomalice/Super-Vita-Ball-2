@@ -39,9 +39,16 @@ unsigned g_some_other_flags;short g_another_stage_id,current_stage_id;
 unsigned char stageselect_is_storymode[32],lbl_1_bss_1744[8];char current_stage_name[128];
 int in_practice_mode,g_some_course_length;struct PracticeModeStageInfo g_stage_id_in_practice_mode[6];
 static int busy,queued=-1,course_inits,draws,test_records,fence_ready=1,packets_enabled;
+static uint64_t test_now;
+static unsigned game_errors;
+uint64_t platform_get_ticks_ms(void){return test_now;}
+unsigned smbita_gx_errors(void){return game_errors;}
+int smbita_touch_ui_select(int menu){(void)menu;return -1;}
+void smbita_touch_ui_area(int menu,int item,float x,float y,float w,float h,int pivot){}
 void smbita_frame_log_submit(const char *line,size_t length){
  assert(length>0&&(strstr(line,"GXM dev_test event=")==line||
-                   strstr(line,"GXM benchmark event=")==line));++test_records;
+                   strstr(line,"GXM benchmark event=")==line||
+                   strstr(line,"GXM stage_sweep stage_id=")==line));++test_records;
 }
 int smbita_gxm_dev_stage_barrier(void){return fence_ready;}
 int smbita_gxm_set_native_packets(int enabled){int old=packets_enabled;packets_enabled=enabled;return old;}
@@ -58,10 +65,11 @@ void textdraw_set_pos(float a,float b){}void textdraw_set_mul_color(unsigned c){
 void textdraw_printf(const char*f,...){assert(g_smth_with_sprite_draw_reqs_widescreen==4);++draws;}
 '''+source+r'''
 static void pad(unsigned b){SmbitaPadSample s={b,255,0,255,0,1};smbita_dev_menu_input(&s);
- if(open||pending>=0||suppress)assert(!s.buttons&&s.lx==128&&s.ly==128&&s.rx==128&&s.ry==128);}
+ if(open||pending>=0||sweep_active>=0||suppress)assert(!s.buttons&&s.lx==128&&s.ly==128&&s.rx==128&&s.ry==128);}
 int main(void){
  unlink(SMBITA_BENCHMARK_PATH);
  rmdir(SMBITA_BENCHMARK_PATH);
+ unlink(SMBITA_STAGE_SWEEP_PATH);
  g_poolInfo.playerPool.statusList=g_poolInfo.playerBuf;
  main_mode=0;sub_mode=20;
  pad(SMB_PAD_L);assert(!open);pad(0);
@@ -103,8 +111,13 @@ int main(void){
  pad(SMB_PAD_L|SMB_PAD_START);pad(0);smbita_dev_menu_tick();assert(benchmark_ticks==BENCHMARK_PLAY_TICKS-1);
  pad(SMB_PAD_CIRCLE);pad(0);smbita_dev_menu_tick();
  assert(benchmark_active==-1&&baseline_sampled[0]&&pending==-1&&queued==1);
+ assert(completed_pending==0);
+ sub_mode=0x39;smbita_dev_menu_tick();assert(completed_pending==0);
+ sub_mode=0x33;
+ for(unsigned j=0;j<TEST_STABLE_TICKS;++j)smbita_dev_menu_tick();
  smbita_dev_menu_tick();assert(pending==-1&&queued==1&&benchmark_next(BENCHMARK_MANUAL)==1);
  pad(SMB_PAD_L|SMB_PAD_START);pad(0);pad(SMB_PAD_UP);pad(0);
+ assert(completed_pending==-1);
  pad(SMB_PAD_CROSS);pad(0);assert(!open&&packet_test&&packets_enabled);
  sub_mode=0x35;smbita_dev_menu_tick();assert(!packet_test&&!packets_enabled);
  sub_mode=0x33;pad(SMB_PAD_L|SMB_PAD_START);pad(0);pad(SMB_PAD_DOWN);pad(0);assert(row==0);
@@ -198,12 +211,47 @@ int main(void){
   smbita_dev_menu_tick();
  }
  assert(open&&!benchmark_tour&&benchmark_tour_samples(BENCHMARK_TOUR_OFF)==BENCHMARK_COUNT);
+ /* A complete sweep exercises every unique stage through the real queue,
+  * verifies READY before sampling PLAY, and records renderer errors. */
+ unsigned char covered[SWEEP_STAGE_IDS]={0};
+ for(unsigned i=0;i<sweep_count;++i){unsigned id=catalog[sweep_indices[i]].id;assert(!covered[id]);covered[id]=1;}
+ for(unsigned i=0;i<total;++i)assert(covered[catalog[i].id]);
+ pad(SMB_PAD_SELECT);pad(0);
+ for(unsigned i=0;i<sweep_count;++i) {
+  const int id=catalog[sweep_indices[i]].id;
+  assert(sweep_active==(int)i&&!open&&sweep_status[id]==SWEEP_RUNNING);
+  smbita_dev_menu_tick();
+  assert(queued==id);
+  current_stage_id=queued;main_mode_request=sub_mode_request=-1;
+  main_mode=2;sub_mode=0x33;test_now+=16;smbita_dev_menu_tick();assert(!sweep_ticks);
+  sub_mode=0x31;test_now+=16;smbita_dev_menu_tick();assert(sweep_ready_ms);
+  sub_mode=0x33;
+  if(i==5) ++game_errors;
+  for(unsigned j=0;j<SWEEP_PLAY_TICKS;++j){test_now+=16;smbita_dev_menu_tick();}
+  assert(sweep_status[id]==(i==5?SWEEP_RENDER:SWEEP_PASS));
+ }
+ assert(open&&sweep_active<0&&sweep_next()<0);
+ /* A second sweep keeps the previous journal and resumes around a power loss. */
+ pad(SMB_PAD_SELECT);pad(0);assert(sweep_active==0);
+ const unsigned initial=catalog[sweep_indices[0]].id;
+ pending=sweep_active=-1;open=1;sweep_loaded=0;
+ memset(sweep_status,0,sizeof sweep_status);sweep_restore();
+ assert(sweep_status[initial]==SWEEP_RUNNING);
+ pad(SMB_PAD_SELECT);pad(0);assert(sweep_active==1&&sweep_status[initial]==SWEEP_INCOMPLETE);
+ const unsigned second=catalog[sweep_indices[1]].id;
+ pad(SMB_PAD_CIRCLE);pad(0);assert(open&&sweep_active<0&&sweep_status[second]==SWEEP_PAUSED&&sweep_next()==1);
+ pad(SMB_PAD_SELECT);pad(0);test_now+=SWEEP_TIMEOUT_MS;smbita_dev_menu_tick();
+ assert(sweep_active<0&&pending<0&&sweep_status[second]==SWEEP_TIMEOUT);
+ pad(SMB_PAD_SELECT);pad(0);const unsigned third=catalog[sweep_indices[2]].id;
+ fence_ready=-1;smbita_dev_menu_tick();assert(sweep_active<0&&sweep_status[third]==SWEEP_BARRIER);
  assert(test_records>(int)total);
  assert(unlink(SMBITA_BENCHMARK_PATH)==0);
- printf("PASS: native catalog, 12 benchmark stages, journal recovery, fenced tour, warmup and packet cancellation\n");
+ assert(unlink(SMBITA_STAGE_SWEEP_PATH)==0);
+ printf("PASS: %u unique stages, 12-stage benchmark, sweep error detection and journal recovery\n",sweep_count);
 }
 '''
- compile_run(out,'dev-menu',code,(f'-DSMBITA_BENCHMARK_PATH="{out.resolve() / "benchmark-checklist.txt"}"',))
+ compile_run(out,'dev-menu',code,(f'-DSMBITA_BENCHMARK_PATH="{out.resolve() / "benchmark-checklist.txt"}"',
+                                  f'-DSMBITA_STAGE_SWEEP_PATH="{out.resolve() / "all-stage-checklist.txt"}"'))
 
 if __name__=='__main__':
  p=argparse.ArgumentParser();p.add_argument('decomp',type=Path);p.add_argument('out',type=Path);a=p.parse_args();check(a.decomp,a.out)

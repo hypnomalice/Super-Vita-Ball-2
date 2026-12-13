@@ -279,9 +279,34 @@ def analyze(lines):
     }
 
 
+def analyze_stage_sweep(lines):
+    names = {"R": "incomplete", "D": "passed", "T": "timeout", "B": "renderer barrier failed",
+             "E": "renderer error", "I": "paused", "X": "interrupted"}
+    stages = {}
+    for line in lines:
+        fields = line.split()
+        if not line.endswith("\n") or len(fields) != 8 or fields[0] != "AS1":
+            continue
+        if fields[1:3] == ["0", "N"]:
+            stages.clear()
+            continue
+        if not fields[1].isdecimal() or fields[2] not in names or not all(v.isdecimal() for v in fields[3:]):
+            continue
+        stage_id = int(fields[1])
+        elapsed, ready, play, ticks, errors = map(int, fields[3:])
+        stages[stage_id] = dict(stage_id=stage_id, status=names[fields[2]], elapsed_ms=elapsed,
+                                ready_ms=ready, play_ms=play, play_ticks=ticks, renderer_errors=errors)
+    return {
+        "passed": sum(row["status"] == "passed" for row in stages.values()),
+        "issues": [row for row in stages.values() if row["status"] not in ("passed", "paused")],
+        "stages": list(stages.values()),
+    }
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=Path)
+    parser.add_argument("--stage-sweep", action="store_true", help="Read an all-stage-checklist.txt journal.")
     args = parser.parse_args()
     with args.log.open(encoding="utf-8", errors="replace") as log:
-        print(json.dumps(analyze(log), indent=2))
+        print(json.dumps(analyze_stage_sweep(log) if args.stage_sweep else analyze(log), indent=2))

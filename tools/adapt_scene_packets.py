@@ -85,6 +85,18 @@ static const void *s_shadow_model;
 static const SmbitaShadowBounds *s_shadow_bounds;
 static unsigned s_shadow_count;
 
+/* This callback appends one projected shadow stage using TEXMTX5. The
+ * first material computes the projection and must always execute normally.
+ * Only subsequent materials can reuse it, without any concurrent scroll. */
+extern void fn_1_8CCF8(struct BallEnvArg *) __attribute__((weak));
+extern void fn_1_8010C(struct BallEnvArg *) __attribute__((weak));
+extern const float *smbita_gx_projection5(void) __attribute__((weak));
+static int smbita_projected_material(void) {
+    return s_avdisp_flag_320 && s_avdisp_flag_320 == (uintptr_t)fn_1_8CCF8 &&
+           !s_custom_tex_mtx_on && smbita_gx_projection5 &&
+           smbita_gxm_rt_variants_enabled && smbita_gxm_rt_variants_enabled();
+}
+
 int smbita_shadow_model_overlap(struct GMAModel *model, const SmbitaShadowBounds *bounds) {
     const SmbitaModelPacket *packet = smbita_scene_model_packet(model);
     return !packet || smbita_shadow_bounds_overlap(&packet->bounds, bounds);
@@ -166,7 +178,8 @@ void smbita_shadow_set_scope(const void *model, const SmbitaShadowBounds *bounds
         (s_materialAlpha == 1.0f || (!(shape->flags & 1u) &&
            s_materialAlpha >= 0.0f && s_materialAlpha <= 1.0f)));
     if ((smbita_scene_zero_gx_enabled() || threaded_zgx) && packet && packet->shape == shape &&
-        !s_custom_material_cb && !s_avdisp_flag_320 && material_eligible &&
+        !s_custom_material_cb && (!s_avdisp_flag_320 ||
+            (threaded_zgx && !s_material_first && smbita_projected_material())) && material_eligible &&
         !(model->flags & (GCMF_STITCHING | GCMF_SKIN | GCMF_EFFECTIVE)) &&
         &smbita_gxm_zgx_replay && &smbita_gxm_zgx_capture_begin) {
         int zgx_ok = 1;
@@ -189,15 +202,17 @@ void smbita_shadow_set_scope(const void *model, const SmbitaShadowBounds *bounds
         if (specular && (!threaded_zgx || !variants || !smbita_core0_feature(1u) ||
             ((specular & 2u) && !s_ptTexMtx12Loaded)))
             zgx_ok = 0;
-        if (zgx_ok) {
+        const float *custom_tm = s_avdisp_flag_320 ? smbita_gx_projection5() :
+                                 s_custom_tex_mtx_on ? &s_custom_tex_mtx[0][0] : NULL;
+        if (zgx_ok && (!s_avdisp_flag_320 || custom_tm)) {
             render_end_frame();
             int fog_off = (shape->flags & (1u << 2)) != 0;
-            const float *custom_tm = s_custom_tex_mtx_on ? &s_custom_tex_mtx[0][0] : NULL;
             if (threaded_zgx) {
                 const int result = smbita_gxm_rt_shape(shape, s_ambient, s_lightMask, s_lightAttnFn,
                     s_avdisp_mode_374, fog_off, custom_tm, s_materialAlpha,
                     neutral_material ? NULL : s_postMult, neutral_material ? NULL : s_postAdd,
-                    specular, (specular & 2u) ? s_infLightColor : NULL, smbita_prepare_replay_specular);
+                    specular, (specular & 2u) ? s_infLightColor : NULL, smbita_prepare_replay_specular,
+                    s_avdisp_flag_320 ? 45u : custom_tm ? 36u : 0u);
                 smbita_core0_audit_lookup(result);
                 if (result > 0) return packet->next;
                 zgx_captured = result < 0;
@@ -399,7 +414,11 @@ void smbita_shadow_set_scope(const void *model, const SmbitaShadowBounds *bounds
                           (!s_custom_material_cb && !s_avdisp_flag_320 && !g_mtx_trace &&
                           (smbita_scene_model_can_cache(model) ||
                            (smbita_gxm_rt_models_enabled && smbita_gxm_rt_models_enabled() && smbita_scene_model_owned(model))))) ? model:NULL;
-    SmbitaModelPacket *scene=((!s_custom_material_cb && !s_avdisp_flag_320 && !g_mtx_trace) ||
+    /* Scrolling changes texture coordinates only. Use the static bounds,
+     * but keep the indirect-material callback on every surviving shape. */
+    int lava_static = s_avdisp_flag_320 && s_avdisp_flag_320 == (uintptr_t)fn_1_8010C &&
+        !(model->flags & (GCMF_STITCHING | GCMF_SKIN | GCMF_EFFECTIVE));
+    SmbitaModelPacket *scene=((!s_custom_material_cb && (!s_avdisp_flag_320 || smbita_projected_material() || lava_static) && !g_mtx_trace) ||
                             s_shadow_model == model)?
                             smbita_scene_model_packet(model):NULL;
     int visibility=1;
@@ -469,14 +488,26 @@ void smbita_shadow_set_scope(const void *model, const SmbitaShadowBounds *bounds
             }
             if (!zgx_m_hit) {
                 extern int smbita_gxm_particle_registered(const void *) __attribute__((weak));
-                int join = drawOpaque && scene && s_shadow_model != model && !smbita_scene_zero_gx_enabled() &&
+                int join = drawOpaque && scene && !s_avdisp_flag_320 && s_shadow_model != model && !smbita_scene_zero_gx_enabled() &&
                            !(smbita_gxm_particle_registered && smbita_gxm_particle_registered(model));
                 #ifdef __vita__
                 unsigned char visible[TOWN_SHAPES];
                 const TownVisibility *town=drawOpaque && s_shadow_model != model && town_enabled ? town_visibility(model,visible):NULL;
+                int projected_tail = drawOpaque && scene && !town && s_shadow_model != model &&
+                    model->opaqueShapeCount >= 3 && smbita_projected_material();
                 #endif
                 for (i = 0; i < model->opaqueShapeCount; i++) {
                     #ifdef __vita__
+                    /* The leading GX material installs TEXMTX5. Try the
+                     * remainder once, preserving opaque order and culling. */
+                    if (projected_tail && i && !s_material_first) {
+                        projected_tail = 0;
+                        if (i+1 < model->opaqueShapeCount &&
+                            smbita_try_ordered_model(model, scene, 1, 0, parent_inside, i)) {
+                            shape = s_scene_shapes[scene->first + model->opaqueShapeCount - 1].next;
+                            break;
+                        }
+                    }
                     if (town && !visible[i]) {
                         shape=town->next[i];
                         ++smbita_town_stats[1];
@@ -524,7 +555,7 @@ void smbita_shadow_set_scope(const void *model, const SmbitaShadowBounds *bounds
     assert body.count(marker) == 1
     body=body.replace(marker, '''#ifdef __vita__
     if (scene && s_shadow_model != model &&
-        smbita_try_ordered_model(model, scene, drawOpaque, drawTranslucent, parent_inside)) {
+        smbita_try_ordered_model(model, scene, drawOpaque, drawTranslucent, parent_inside, 0)) {
         s_texMtx0Loaded = s_ptTexMtx0Loaded = s_ptTexMtx12Loaded = 0;
         model->flags &= ~0x60u;
         s_scene_deform_owner = NULL;
@@ -539,19 +570,20 @@ void smbita_shadow_set_scope(const void *model, const SmbitaShadowBounds *bounds
 extern unsigned smbita_coin_render_scope;
 extern unsigned smbita_lava_fire_scope, smbita_whale_deferred_scope;
 static int smbita_try_ordered_model(struct GMAModel *model, const SmbitaModelPacket *scene,
-                                     int opaque, int translucent, int parent_inside)
+                                     int opaque, int translucent, int parent_inside, unsigned projected_first)
 {
     const int coin = smbita_coin_render_scope;
     const int deferred = smbita_deferred_scope;
     const int surgical = smbita_core0_feature(SMBITA_CORE0_ORDERED_ITEMS) &&
         (coin || (deferred && (smbita_lava_fire_scope || smbita_whale_deferred_scope)));
-    if (!surgical && !smbita_core0_feature(32768u)) return 0;
-    if ((!coin && !deferred) || !smbita_gxm_rt_ordered_model || s_scene_minimap ||
-        s_custom_material_cb || s_avdisp_flag_320 || s_custom_tex_mtx_on || g_mtx_trace ||
+    if (!projected_first && !surgical && !smbita_core0_feature(32768u)) return 0;
+    if ((!projected_first && !coin && !deferred) || !smbita_gxm_rt_ordered_model || s_scene_minimap ||
+        s_custom_material_cb || (s_avdisp_flag_320 && !projected_first) || g_mtx_trace ||
+        (s_custom_tex_mtx_on && !(deferred && smbita_whale_deferred_scope)) ||
         (model->flags & (GCMF_STITCHING | GCMF_SKIN | GCMF_EFFECTIVE)) ||
         !(s_materialAlpha >= 0.0f && s_materialAlpha <= 1.0f)) return 0;
     if (coin && s_materialAlpha != 1.0f) return 0;
-    const unsigned first = opaque ? 0 : model->opaqueShapeCount;
+    const unsigned first = opaque ? projected_first : model->opaqueShapeCount;
     const unsigned end = translucent ? scene->count : model->opaqueShapeCount;
     if (end <= first || end - first > 32u) return 0;
     const void *shapes[32];
@@ -582,10 +614,14 @@ static int smbita_try_ordered_model(struct GMAModel *model, const SmbitaModelPac
     int neutral = s_materialAlpha == 1.0f;
     for (unsigned c = 0; c < 4; ++c)
         neutral &= s_postMult[c] == 1.0f && s_postAdd[c] == 0.0f;
+    if (projected_first && (!neutral || count < 2)) return 0;
     render_end_frame();
+    const float *custom = projected_first ? smbita_gx_projection5() :
+        s_custom_tex_mtx_on ? &s_custom_tex_mtx[0][0] : NULL;
     return smbita_gxm_rt_ordered_model(shapes, count, s_ambient, s_lightMask, s_lightAttnFn,
         s_avdisp_mode_374, fog_off, s_materialAlpha,
-        neutral ? NULL : s_postMult, neutral ? NULL : s_postAdd);
+        neutral ? NULL : s_postMult, neutral ? NULL : s_postAdd,
+        projected_first ? 45u : custom ? 36u : 0u, custom);
 }
 #endif
 
@@ -614,12 +650,20 @@ void *smbita_gx_retained_texture(const GXTexObj *object) {
 
 /* GMA texture scrolling updates GX_TEXMTX2. Texcoord indices and
  * texture-map slots are independent of this matrix selector. */
-unsigned smbita_gx_zgx_texmtx2_mask(void) {
+const float *smbita_gx_projection5(void) {
+    return g_core ? &g_core->texture_matrices[5][0][0] : NULL;
+}
+
+unsigned smbita_gx_zgx_matrix_mask(unsigned selector) {
     unsigned mask=0;
     if(g_core)
         for(unsigned i=0;i<4;++i)
-            if(g_core->current_tex_coord_gen[i]==36)mask|=1u<<i;
+            if(g_core->current_tex_coord_gen[i]==selector)mask|=1u<<i;
     return mask;
+}
+
+unsigned smbita_gx_zgx_texmtx2_mask(void) {
+    return smbita_gx_zgx_matrix_mask(36);
 }
 
 unsigned smbita_gx_zgx_specular_coords(void) {

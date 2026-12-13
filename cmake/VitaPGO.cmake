@@ -35,8 +35,8 @@ foreach(_target IN ITEMS smbita_game smbita_sdk smbita_gx_core smbita_gx_vitagl)
             endif()
             if(_source MATCHES "/(mathutil_tables_gen|data_init_gen|font_defs_gen|DEMOFont|ape_face|lens_flare2|rc_names)\\.c$")
                 set_property(SOURCE "${_source}" APPEND PROPERTY COMPILE_OPTIONS -Wno-error=missing-profile)
-            elseif(_source MATCHES "/(mini_ranking|adv|memcard_mkb2|musyx_shim)\\.c$")
-                # These paths are outside the scope of the current Main Game training.
+            elseif(_source MATCHES "/(mini_ranking|adv|memcard_mkb2|musyx_shim|sel_ngc(_option|_sprite)?|scen_(disp|stage)|pause_menu|hud|rend_efc_(wormhole|mirror|ripple))\\.c$")
+                # Training predates these generated frontend paths.
                 set_property(SOURCE "${_source}" APPEND PROPERTY COMPILE_OPTIONS -fno-profile-use)
             endif()
         endforeach()

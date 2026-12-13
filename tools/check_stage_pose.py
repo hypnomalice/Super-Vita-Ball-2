@@ -54,8 +54,13 @@ static void original_pose(struct ItemGroup *ig, struct StageCollHeader *coll)
     collision = adapt_raycast((args.decomp / 'src/main_loop/stcoli.c').read_text())
     lo, _, hi = function_span(collision, 'raycast_triangle_matrix')
     fixture += collision[lo:hi] + '\n'
+    keyframes = (args.decomp / 'src/main_loop/keyframe.c').read_text()
+    lo, _, hi = function_span(keyframes, 'evaluate_stagedef_keyframe', 'float')
+    fixture += 'struct StageKeyframe {int easeType; float time, value, tangentIn, tangentOut;};\n'
+    fixture += keyframes[lo:hi] + '\n'
     fixture += r'''
 #include "vita_stage_pose.inc"
+#include "vita_stage_curve.inc"
 
 static u32 state = 31293119u;
 static u32 next(void) { state = state * 1664525u + 1013904223u; return state; }
@@ -75,6 +80,18 @@ static S16Vec rotation(void) {
     return result;
 }
 int main(void) {
+    struct StageKeyframe keys[896];
+    for (int n = 1; n <= 896; n += n < 20 ? 1 : 73) {
+        for (int k = 0; k < n; ++k)
+            keys[k] = (struct StageKeyframe){k % 3, (float)(k - (k % 13 == 7)),
+                                             coordinate(), coordinate(), coordinate()};
+        for (int i = -1; i <= 8*n; ++i) {
+            float t = i / 8.0f;
+            float native = evaluate_stagedef_keyframe(t,n,keys);
+            float sliced = stage_curve_value(t,n,keys);
+            assert(!memcmp(&native, &sliced, sizeof native));
+        }
+    }
     for (unsigned group = 0; group < 600; ++group) {
         struct StageCollHeader coll = {position(), rotation()};
         struct ItemGroup input = {0};
@@ -118,7 +135,7 @@ int main(void) {
                         str(path), str(shim / 'mathutil_tables_gen.c'), '-lm', '-o', str(executable)],
                        check=True)
         subprocess.run([str(executable)], check=True)
-    print('24,000 stage poses and raycast transforms match bit-for-bit')
+    print('Keyframe slices, 24,000 stage poses and raycast transforms match bit-for-bit')
 
 
 if __name__ == '__main__':

@@ -8,7 +8,7 @@ typedef struct {
     int light_attn;
     RtInts blend, depth;
     int acmp[4];
-    unsigned fog, deform_draws, specular;
+    unsigned fog, deform_draws, specular, live_matrix;
     float specular_light[3];
     float material[9];
 } RtZgxKey;
@@ -19,7 +19,7 @@ typedef struct {
     unsigned capture_frame, attempts, draw_count;
     atomic_uint result;
 } RtZgxTicket;
-typedef struct { RtZgxKey key; float ambient[3]; unsigned index; } RtZgxBegin;
+typedef struct { RtZgxKey key; float ambient[3], base_amb[3]; unsigned index; } RtZgxBegin;
 typedef struct { unsigned index, draws; } RtZgxEnd;
 typedef struct {
     float mv[16], nrm[16], ambient[3];
@@ -56,6 +56,7 @@ static void rt_zgx_start_worker(const RtZgxBegin *command) {
     entry->fog_type = key->fog;
     memcpy(entry->acmp, key->acmp, sizeof entry->acmp);
     memcpy(entry->ambient, command->ambient, sizeof entry->ambient);
+    memcpy(entry->shape_base_amb, command->base_amb, sizeof entry->shape_base_amb);
     zgx.capturing = entry;
 }
 static void rt_zgx_finish_worker(const RtZgxEnd *command) {
@@ -101,7 +102,7 @@ static void rt_zgx_replay_worker(const RtZgxReplay *command) {
 enum { RT_MODEL_SHAPES = 128 };
 typedef struct {
     float mv[16], nrm[16], ambient[3];
-    unsigned count, ordered;
+    unsigned count, ordered, live_matrix;
     uint16_t indices[];
 } RtZgxModel;
 
@@ -114,15 +115,22 @@ static int rt_zgx_entry_live(const ZeroGxEntry *entry) {
 }
 
 static void rt_zgx_model_worker(const RtZgxModel *command) {
+    const float *custom = command->live_matrix ?
+        (const float *)(command->indices + ((command->count + 1u) & ~1u)) : NULL;
     const ZeroGxDraw *draws[RT_MODEL_SHAPES * ZGX_MAX_DRAWS];
+    uint8_t draw_amb_changed[RT_MODEL_SHAPES * ZGX_MAX_DRAWS];
     unsigned count = 0;
     for (unsigned i = 0; i < command->count; ++i) {
         const ZeroGxEntry *entry = &zgx.entries[command->indices[i]];
-        if (!rt_zgx_entry_live(entry) || memcmp(entry->ambient, command->ambient, sizeof entry->ambient)) {
+        const int changed = memcmp(entry->ambient, command->ambient, sizeof entry->ambient) != 0;
+        if (!rt_zgx_entry_live(entry) || (changed && !entry->amb_scalable)) {
             gxm_fail("threaded native model state", -1);
             return;
         }
-        for (unsigned j = 0; j < entry->draw_count; ++j) draws[count++] = &entry->draws[j];
+        for (unsigned j = 0; j < entry->draw_count; ++j) {
+            draw_amb_changed[count] = (uint8_t)changed;
+            draws[count++] = &entry->draws[j];
+        }
     }
     GxDrawConsts *dc = &rt_render.constants.draw;
     float mv[16], nrm[16];
@@ -141,7 +149,8 @@ static void rt_zgx_model_worker(const RtZgxModel *command) {
         if (!command->ordered && width && vertices >= width && vertices % width == 0) {
             for (; end < count; ++end) {
                 const ZeroGxDraw *next = draws[end];
-                if (next->nverts < width || next->nverts % width ||
+                if (draw_amb_changed[end] != draw_amb_changed[i] ||
+                    next->nverts < width || next->nverts % width ||
                     next->nverts > GXM_INDEX_VERTICES - vertices ||
                     (const uint8_t *)first->vbo + (size_t)vertices * 64u != next->vbo ||
                     !zgx_draws_mergeable(first, next)) break;
@@ -155,7 +164,8 @@ static void rt_zgx_model_worker(const RtZgxModel *command) {
             first = &merged;
             zgx.draws_merged += end - i - 1u;
         }
-        zgx_submit_draws(first, 1, dc, &rt_render.constants.tev, command->ambient, 0, NULL, command->ordered, NULL);
+        zgx_submit_draws(first, 1, dc, &rt_render.constants.tev, command->ambient,
+                         draw_amb_changed[i], custom, command->ordered, NULL);
         i = end;
     }
     ++zgx.model_hits;

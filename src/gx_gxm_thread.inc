@@ -81,10 +81,10 @@ static struct {
     uintptr_t static_base;
     uint64_t began, wait;
     unsigned barriers, bytes, vertex_bytes, overflow;
-    unsigned background_prefix, whole_scene, menu_dim, replay_enabled, game_play, author_play, producer_fast;
+    unsigned background_prefix, whole_scene, menu_dim, replay_enabled, game_play, game_ready, author_play, producer_fast;
     unsigned map_period, map_age, map_valid, map_pending, map_deferred, world_ended;
     unsigned captures_this_frame;
-    unsigned texture_batch, texture_upload_bytes, texture_batch_ops;
+    unsigned texture_batch, texture_upload_bytes, texture_batch_ops, texture_batch_zgx_invalidate;
     unsigned map_frames, map_refreshes, map_reuses, map_defers, map_overlaps;
     int stage, map_stage, map_zoom;
     GxmMapRect map_rect;
@@ -302,7 +302,7 @@ int smbita_gxm_render_thread_owner(void) {
 }
 
 int smbita_gxm_rt_shapes_enabled(void) {
-    return rt_enabled && rt.replay_enabled && (rt.game_play || rt.author_play) && !rt.texture_batch;
+    return rt_enabled && rt.replay_enabled && (rt.game_play || rt.game_ready || rt.author_play) && !rt.texture_batch;
 }
 
 int smbita_gxm_render_thread_log(const char *line, size_t length) {
@@ -858,12 +858,25 @@ static void rt_record_constants(const GxDrawCall *draw, int live_only) {
 }
 
 enum { RT_ZGX_WAYS = 8 };
+/* A crowded primary set must not force all remaining variants back through
+ * GX. Give each mesh a second set, without evicting live worker tickets. */
+static inline unsigned rt_zgx_slot(unsigned base, unsigned probe, const void *shape) {
+    if (probe < RT_ZGX_WAYS) return base + probe;
+    const unsigned hash = (unsigned)((uintptr_t)shape >> 2) * 2654435761u;
+    unsigned other = (hash >> 20) & (ZGX_SLOTS - RT_ZGX_WAYS);
+    if (other == base) other ^= RT_ZGX_WAYS;
+    return other + probe - RT_ZGX_WAYS;
+}
+extern unsigned smbita_gx_zgx_matrix_mask(unsigned selector);
 
 static unsigned rt_zgx_base(const RtZgxKey *key) {
     if (core0_features & 8u) {
         unsigned h = (unsigned)((uintptr_t)key->shape >> 2) ^
             (unsigned)(key->mode * 113u + key->fog * 31u + key->depth.b * 257u +
                        key->blend.a * 13u + key->deform_draws * 97u + key->specular * 67u);
+        /* Spread variants of the same mesh over different buckets. */
+        h ^= key->live_matrix * 7919u + key->light_mask * 241u +
+             key->depth.c * 509u + key->blend.b * 701u + key->blend.c * 1031u;
         h ^= h >> 15;
         h *= 0x9e3779b1u;
         return (h >> 20) & (ZGX_SLOTS - RT_ZGX_WAYS);
@@ -874,7 +887,8 @@ static unsigned rt_zgx_base(const RtZgxKey *key) {
 }
 
 static int rt_zgx_start_capture(const RtZgxKey *key, const float ambient[3], unsigned available) {
-    if ((rt.game_play || rt.author_play) && rt.captures_this_frame >= 6) return 0;
+    const unsigned cap = rt.game_ready ? 24u : 6u;
+    if ((rt.game_play || rt.game_ready || rt.author_play) && rt.captures_this_frame >= cap) return 0;
     ++rt.captures_this_frame;
     RtZgxTicket *ticket = &rt_tickets[available];
     if (memcmp(&ticket->key, key, sizeof *key)) ticket->attempts = 0;
@@ -886,6 +900,7 @@ static int rt_zgx_start_capture(const RtZgxKey *key, const float ambient[3], uns
     RtZgxBegin *command = rt_append(RT_ZGX_BEGIN, sizeof *command);
     command->key = *key;
     memcpy(command->ambient, ambient, sizeof command->ambient);
+    zgx_shape_base_ambient(key->shape, command->base_amb);
     command->index = available;
     rt_zgx_expected = 0;
     rt_zgx_recording = (int)available;
@@ -899,7 +914,8 @@ int smbita_gxm_rt_variants_enabled(void) { return rt_enabled && rt.producer_fast
 int smbita_gxm_rt_shape(const void *shape, const float ambient[3], unsigned lights, int attn,
                         unsigned mode, int fog_off, const float *custom, float alpha,
                         const float *post_mult, const float *post_add, unsigned specular,
-                        const float *specular_light, void (*prepare_specular)(unsigned)) {
+                        const float *specular_light, void (*prepare_specular)(unsigned),
+                        unsigned live_matrix) {
     if (!smbita_gxm_rt_shapes_enabled() || rt_zgx_recording >= 0 ||
         !shape || !smbita_gx_sync_live_state || !(rt.raster.valid & RT_DP) ||
         !rt.raster.depth.a || (!rt.producer_fast && (!rt.raster.depth.c || alpha != 1.0f))) return 0;
@@ -910,6 +926,7 @@ int smbita_gxm_rt_shape(const void *shape, const float ambient[3], unsigned ligh
     if (!smbita_gx_sync_live_state(&dc, &tc, 0, fog_off, &fog)) return 0;
     RtZgxKey key = {0};
     key.shape = shape;
+    key.live_matrix = live_matrix;
     key.specular = specular;
     if (specular_light) memcpy(key.specular_light, specular_light, sizeof key.specular_light);
     if (post_mult) {
@@ -929,7 +946,8 @@ int smbita_gxm_rt_shape(const void *shape, const float ambient[3], unsigned ligh
     memcpy(key.acmp, dc->acmp, sizeof key.acmp);
     const unsigned base = rt_zgx_base(&key);
     unsigned available = ZGX_SLOTS;
-    for (unsigned i = base; i < base + RT_ZGX_WAYS; ++i) {
+    for (unsigned probe = 0; probe < RT_ZGX_WAYS * 2; ++probe) {
+        const unsigned i = rt_zgx_slot(base, probe, key.shape);
         RtZgxTicket *ticket = &rt_tickets[i];
         if (!ticket->key.shape || ticket->key.tex_gen != key.tex_gen || ticket->key.vbo_gen != key.vbo_gen) {
             if (available == ZGX_SLOTS) available = i;
@@ -942,7 +960,7 @@ int smbita_gxm_rt_shape(const void *shape, const float ambient[3], unsigned ligh
             /* The first pass may still be decoding into a transient stream.
              * Once the VBO is resident, replace only a completed rejected
              * ticket. Bound retries for permanently animated geometry. */
-            if ((core0_features & 8u) && !custom && reason == 3 &&
+            if ((core0_features & 8u) && reason == 3 &&
                 ticket->attempts < 3 && rt.frame_number - ticket->capture_frame >= 60)
                 return rt_zgx_start_capture(&key, ambient, i);
             if (smbita_core0_audit) {
@@ -977,7 +995,7 @@ int smbita_gxm_rt_shape(const void *shape, const float ambient[3], unsigned ligh
         }
         return 1;
     }
-    if (available == ZGX_SLOTS || custom) {
+    if (available == ZGX_SLOTS || (custom && (!rt.producer_fast || !live_matrix))) {
         if (smbita_core0_audit) {
             if (available == ZGX_SLOTS) ++rt.replay_full;
             else ++rt.replay_custom;
@@ -994,7 +1012,9 @@ int smbita_gxm_rt_models_enabled(void) {
 
 static int rt_replay_model(const void *const *shapes, unsigned count, const float ambient[3],
                            unsigned lights, int attn, unsigned mode, int fog_off, int ordered,
-                           float alpha, const float *post_mult, const float *post_add) {
+                           float alpha, const float *post_mult, const float *post_add,
+                           unsigned live_matrix, const float *custom) {
+    if (live_matrix && (!custom || !ordered || (live_matrix != 36 && live_matrix != 45))) return 0;
     if (!smbita_gxm_rt_models_enabled() || count < (ordered ? 1u : 2u) || count > RT_MODEL_SHAPES ||
         rt_zgx_recording >= 0 ||
         !smbita_gx_sync_live_state || !(rt.raster.valid & RT_DP) ||
@@ -1020,6 +1040,7 @@ static int rt_replay_model(const void *const *shapes, unsigned count, const floa
         memcpy(key.material + 1, post_mult, 4 * sizeof(float));
         memcpy(key.material + 5, post_add, 4 * sizeof(float));
     }
+    key.live_matrix = live_matrix;
     uint16_t slots[RT_MODEL_SHAPES];
     unsigned needs_lights = 0;
     static unsigned last_ordered_count;
@@ -1031,16 +1052,25 @@ static int rt_replay_model(const void *const *shapes, unsigned count, const floa
         if (remember && count == last_ordered_count) {
             const unsigned previous = last_ordered_slots[shape];
             const RtZgxTicket *ticket = &rt_tickets[previous];
-            if (!memcmp(&ticket->key, &key, sizeof key) && !memcmp(ticket->ambient, ambient, sizeof ticket->ambient))
-                found = previous;
+            if (!memcmp(&ticket->key, &key, sizeof key)) {
+                const unsigned res = atomic_load_explicit(&ticket->result, memory_order_acquire);
+                if ((res & RT_ZGX_READY) &&
+                    ((res & RT_ZGX_AMBIENT) || !memcmp(ticket->ambient, ambient, sizeof ticket->ambient)))
+                    found = previous;
+            }
         }
         if (found == ZGX_SLOTS) {
             const unsigned base = rt_zgx_base(&key);
-            for (unsigned i = base; i < base + RT_ZGX_WAYS; ++i) {
+            for (unsigned probe = 0; probe < RT_ZGX_WAYS * 2; ++probe) {
+                const unsigned i = rt_zgx_slot(base, probe, key.shape);
                 const RtZgxTicket *ticket = &rt_tickets[i];
-                if (memcmp(&ticket->key, &key, sizeof key) || memcmp(ticket->ambient, ambient, sizeof ticket->ambient)) continue;
-                found = i;
-                break;
+                if (memcmp(&ticket->key, &key, sizeof key)) continue;
+                const unsigned res = atomic_load_explicit(&ticket->result, memory_order_acquire);
+                if ((res & RT_ZGX_READY) &&
+                    ((res & RT_ZGX_AMBIENT) || !memcmp(ticket->ambient, ambient, sizeof ticket->ambient))) {
+                    found = i;
+                    break;
+                }
             }
         }
         if (found == ZGX_SLOTS) return 0;
@@ -1056,7 +1086,9 @@ static int rt_replay_model(const void *const *shapes, unsigned count, const floa
     if (needs_lights) smbita_gx_sync_live_state(&dc, &tc, 1, fog_off, &fog);
     const GxDrawCall live = {.dc=dc,.tc=tc};
     rt_record_constants(&live, needs_lights ? 2 : 1);
-    RtZgxModel *command = rt_append(RT_ZGX_MODEL_REPLAY, sizeof *command + count * sizeof slots[0]);
+    const unsigned index_bytes = (count * sizeof slots[0] + 3u) & ~3u;
+    RtZgxModel *command = rt_append(RT_ZGX_MODEL_REPLAY, sizeof *command + index_bytes +
+                                  (live_matrix ? 12u * sizeof(float) : 0u));
     if (smbita_graph_audit_armed)
         for (unsigned i = 0; i < count; ++i) smbita_graph_audit_armed += rt_tickets[slots[i]].draw_count;
     memcpy(command->mv, dc->mv, sizeof command->mv);
@@ -1064,20 +1096,24 @@ static int rt_replay_model(const void *const *shapes, unsigned count, const floa
     memcpy(command->ambient, ambient, sizeof command->ambient);
     command->count = count;
     command->ordered = ordered;
+    command->live_matrix = live_matrix;
+    if (live_matrix) memcpy((uint8_t *)command->indices + index_bytes, custom, 12u * sizeof(float));
     memcpy(command->indices, slots, count * sizeof slots[0]);
     return 1;
 }
 
 int smbita_gxm_rt_model(const void *const *shapes, unsigned count, const float ambient[3],
                         unsigned lights, int attn, unsigned mode, int fog_off) {
-    return rt_replay_model(shapes, count, ambient, lights, attn, mode, fog_off, 0, 1.0f, NULL, NULL);
+    return rt_replay_model(shapes, count, ambient, lights, attn, mode, fog_off, 0, 1.0f, NULL, NULL, 0, NULL);
 }
 
 int smbita_gxm_rt_ordered_model(const void *const *shapes, unsigned count, const float ambient[3],
                                 unsigned lights, int attn, unsigned mode, int fog_off, float alpha,
-                                const float *post_mult, const float *post_add) {
+                                const float *post_mult, const float *post_add,
+                                unsigned live_matrix, const float *custom) {
     if (!rt.producer_fast) return 0;
-    return rt_replay_model(shapes, count, ambient, lights, attn, mode, fog_off, 1, alpha, post_mult, post_add);
+    return rt_replay_model(shapes, count, ambient, lights, attn, mode, fog_off, 1, alpha, post_mult, post_add,
+                           live_matrix, custom);
 }
 
 static struct {
@@ -1111,7 +1147,8 @@ int smbita_gxm_rt_deform(const void *shape, const unsigned *vertices, unsigned c
 
     const unsigned base = rt_zgx_base(&key);
     unsigned available = ZGX_SLOTS;
-    for (unsigned i = base; i < base + RT_ZGX_WAYS; ++i) {
+    for (unsigned probe = 0; probe < RT_ZGX_WAYS * 2; ++probe) {
+        const unsigned i = rt_zgx_slot(base, probe, key.shape);
         RtZgxTicket *ticket = &rt_tickets[i];
         if (!ticket->key.shape || ticket->key.tex_gen != key.tex_gen || ticket->key.vbo_gen != key.vbo_gen) {
             if (available == ZGX_SLOTS) available = i;
@@ -1215,7 +1252,10 @@ static void rt_draw(const GxDrawCall *draw) {
     packet->specular_coords = 0;
     if (rt_zgx_recording >= 0) {
         ++rt_zgx_expected;
-        if (smbita_gx_zgx_texmtx2_mask) packet->texmtx2 = smbita_gx_zgx_texmtx2_mask();
+        /* Record the *coordinate* routing during GX capture. Replay replaces
+         * just these uniforms with the current scrolling or projection matrix. */
+        unsigned selector = rt_tickets[rt_zgx_recording].key.live_matrix;
+        if (selector) packet->texmtx2 = smbita_gx_zgx_matrix_mask(selector);
         if (rt_tickets[rt_zgx_recording].key.specular)
             packet->specular_coords = smbita_gx_zgx_specular_coords();
     }
@@ -1255,6 +1295,8 @@ static void rt_texture_execute(RtTexture *argument) {
     else rt_texture_call(argument);
 }
 
+static void rt_zgx_invalidate_call(void *unused);
+
 void smbita_gxm_texture_batch_begin(void) {
     if (rt_on_producer()) rt.texture_batch = 1;
 }
@@ -1262,6 +1304,11 @@ void smbita_gxm_texture_batch_begin(void) {
 void smbita_gxm_texture_batch_end(void) {
     if (!rt.texture_batch || !rt_on_producer()) return;
     rt.texture_batch = 0;
+    if (rt.texture_batch_zgx_invalidate) {
+        rt.texture_batch_zgx_invalidate = 0;
+        RtCall *call = rt_append(RT_CALL, sizeof *call);
+        *call = (RtCall){rt_zgx_invalidate_call, NULL};
+    }
     if (rt.texture_batch_ops) {
         ++rt.barriers;
         gxm_render_thread_drain();
@@ -1371,22 +1418,22 @@ static void rt_tex_lod(void *texture, int mip, int min, int mag, float lo, float
     *command = (RtSampler){.texture=t,.mip=mip,.min=min,.mag=mag,.lo=lo,.hi=hi,.bias=bias,.aniso=aniso};
 }
 
-static uint64_t rt_copy_tex(void **handle, int x, int y, int w, int h, int dw, int dh, int format) {
+static __attribute__((no_profile_instrument_function)) uint64_t rt_copy_tex(void **handle, int x, int y, int w, int h, int dw, int dh, int format) {
     if (!rt_enabled) return gxm_copy_tex(handle, x, y, w, h, dw, dh, format);
-    gxm_render_thread_drain();
+    /* Readback is unavailable. The fallback's ordered commands do not need a drain. */
     return 0; /* Keep the GX core's existing unavailable-readback fallback. */
 }
 static int rt_copy_tex_result(uint64_t ticket, void *raw, void *conv, int wait) {
     return rt_enabled ? (wait < 0 ? -1 : 0) : gxm_copy_tex_result(ticket, raw, conv, wait);
 }
-static int rt_read_pixels(int x, int y, int w, int h, int depth, void *out) {
+static __attribute__((no_profile_instrument_function)) int rt_read_pixels(int x, int y, int w, int h, int depth, void *out) {
     if (!rt_enabled) return gxm_read_pixels(x, y, w, h, depth, out);
-    gxm_render_thread_drain();
+    /* No GPU memory is read on this path. */
     return 0;
 }
-static int rt_read_pixels_box(int x, int y, int w, int h, int dw, int dh, void *out) {
+static __attribute__((no_profile_instrument_function)) int rt_read_pixels_box(int x, int y, int w, int h, int dw, int dh, void *out) {
     if (!rt_enabled) return gxm_read_pixels_box(x, y, w, h, dw, dh, out);
-    gxm_render_thread_drain();
+    /* No GPU memory is read on this path. */
     return 0;
 }
 static void rt_vsync_call(void *on) { gxm_vsync(*(const int *)on); }
@@ -1506,6 +1553,7 @@ void smbita_gxm_workload_probe_update(int stage, int theme, const char *main, co
     if (rt.stage != stage) rt.map_valid = rt.map_deferred = 0;
     rt.stage = stage;
     rt.game_play = main && sub && !strcmp(main, "MD_GAME") && !strcmp(sub, "SMD_GAME_PLAY_MAIN");
+    rt.game_ready = main && sub && !strcmp(main, "MD_GAME") && !strcmp(sub, "SMD_GAME_READY_MAIN");
     rt.author_play = (core0_features & SMBITA_CORE0_STORY_RENDER) && main && sub &&
         !strcmp(main, "MD_AUTHOR") && !strcmp(sub, "SMD_AUTHOR_PLAY_MAIN");
     RtScene *scene = rt_append(RT_SCENE, sizeof *scene);
@@ -1580,8 +1628,14 @@ int smbita_gxm_dev_stage_barrier(void) {
 }
 static void rt_zgx_invalidate_call(void *unused) { (void)unused; rt_raw_zgx_invalidate(); }
 void smbita_gxm_zgx_invalidate(void) {
-    if (rt_enabled) rt_call(rt_zgx_invalidate_call, NULL);
-    else rt_raw_zgx_invalidate();
+    if (rt_enabled) {
+        if (rt.texture_batch && rt_on_producer()) {
+            rt.texture_batch_zgx_invalidate = 1;
+            ++rt.texture_batch_ops;
+            return;
+        }
+        rt_call(rt_zgx_invalidate_call, NULL);
+    } else rt_raw_zgx_invalidate();
 }
 
 /* The experimental asset routes are outside the threaded pipeline. Their
@@ -1626,3 +1680,6 @@ const GxGpu gx_gpu_gl = {
     .copy_tex = rt_copy_tex, .copy_tex_result = rt_copy_tex_result,
     .read_frame = gxm_read_frame, .capture = gxm_capture, .restore = gxm_restore
 };
+
+__attribute__((no_profile_instrument_function))
+unsigned smbita_gxm_queued_vertex_bytes(void) { return rt.vertex_bytes; }

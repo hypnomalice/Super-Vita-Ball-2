@@ -454,7 +454,7 @@ static void gx_flush_batch(GxCore* gl) {''', 1)
     source = adapt_minimap_depth_core(source)
     from adapt_efb_fallback import adapt as adapt_efb_fallback
     source = adapt_efb_fallback(source)
-    from adapt_blank_copy_cache import adapt as adapt_blank_copy_cache
+    from adapt_blank_copy_cache import adapt as adapt_blank_copy_cache, REPEAT_EFFECT
     source = adapt_blank_copy_cache(source)
     from adapt_ui_constants import adapt as adapt_ui_constants
     source = adapt_ui_constants(source)
@@ -466,10 +466,37 @@ static void gx_flush_batch(GxCore* gl) {''', 1)
     source = adapt_scene_packets(source)
     from adapt_degenerate_gx import adapt_core as adapt_lava_embers
     source = adapt_lava_embers(source)
+    tex_destroy_loop = '''    if (!s_ntdq) return;
+    gx_flush_pending(gl);
+    for (i = 0; i < s_ntdq; i++) {
+        void* h = s_tdq[i];
+        for (s = 0; s < 8; s++) if (gl->bound_textures[s] == h) break;
+        if (s < 8) { s_tdq[n++] = h; continue; }   /* still bound: keep */
+        g_gpu->tex_destroy(h);
+        g_tex_destroyed++;
+    }
+    s_ntdq = n;'''
+    if source.count(tex_destroy_loop) == 1:
+        source = source.replace(tex_destroy_loop, '''    if (!s_ntdq) return;
+    gx_flush_pending(gl);
+    extern void smbita_gxm_texture_batch_begin(void) __attribute__((weak));
+    extern void smbita_gxm_texture_batch_end(void) __attribute__((weak));
+    const int batch_destroy = s_ntdq > 1 && smbita_gxm_texture_batch_begin && smbita_gxm_texture_batch_end;
+    if (batch_destroy) smbita_gxm_texture_batch_begin();
+    for (i = 0; i < s_ntdq; i++) {
+        void* h = s_tdq[i];
+        for (s = 0; s < 8; s++) if (gl->bound_textures[s] == h) break;
+        if (s < 8) { s_tdq[n++] = h; continue; }   /* still bound: keep */
+        g_gpu->tex_destroy(h);
+        g_tex_destroyed++;
+    }
+    if (batch_destroy) smbita_gxm_texture_batch_end();
+    s_ntdq = n;''', 1)
     # The Vita Main Game links gx_hfr_60, whose selected backend is always
     # the one given to hfr_init. Give the linker a constant dispatch table.
     if fixed_gxm:
         source = source.replace('g_gpu->', 'gx_gpu_gl.')
+        REPEAT_EFFECT = REPEAT_EFFECT.replace('g_gpu->', 'gx_gpu_gl.')
     from adapt_ui_vertices import CORE as ui_quad_core
     from adapt_particles import CORE as particle_core
     return source+ui_quad_core+particle_core+'''
@@ -494,7 +521,7 @@ static void smbita_core_forget_resources(void) {
     s_cp_l=s_cp_t=0;s_cp_w=s_cp_dw=640;s_cp_h=s_cp_dh=480;s_cp_fmt=4;
     s_gc_fb_h=480.0f;g_gx_presents_frames=0;
 }
-'''
+''' + REPEAT_EFFECT
 
 if __name__=='__main__':
     ap=argparse.ArgumentParser(description=__doc__);ap.add_argument('source',type=Path);ap.add_argument('output',type=Path)

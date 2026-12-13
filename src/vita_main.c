@@ -41,16 +41,18 @@ int main(void) {
         fprintf(log, "SMBITA native bring-up (target %dx%d @ %d FPS, party=%d, extras=%d)\n",
                 SMBITA_SCREEN_WIDTH, SMBITA_SCREEN_HEIGHT, SMBITA_TARGET_FPS,
                 SMBITA_ENABLE_PARTY_GAMES, SMBITA_ENABLE_EXTRAS);
+    }
 #ifdef SMBITA_BOOT_GAME
 #ifdef SMBITA_LIVEAREA_REFRESH_ON_BOOT
+    if (log)
         smbita_refresh_livearea(log);
 #endif
-        status = smbita_boot_main_game(log, SMBITA_DATA_DIR "/game.iso");
+    status = smbita_boot_main_game(log, SMBITA_DATA_DIR "/game.iso");
 #elif defined(SMBITA_BUILD_CORE)
+    if (log)
         status = smbita_core_probe(log, SMBITA_DATA_DIR "/game.iso");
 #endif
-        fclose(log);
-    }
+    if (log) fclose(log);
 
     sceKernelExitProcess(status);
 #endif

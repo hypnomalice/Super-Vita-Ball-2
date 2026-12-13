@@ -10,10 +10,27 @@
 #ifdef __vita__
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/threadmgr.h>
+#include <psp2/io/stat.h>
 #endif
 static ISOArchive *disc;
 static const char *userdata=SMBITA_SAVE_DIR "/";
-#ifndef __vita__
+#ifdef __vita__
+void smbita_setup_qa_saves(void)
+{
+    FILE *route = fopen(SMBITA_DATA_DIR "/local_qa.txt", "r");
+    if (!route) return;
+    fclose(route);
+    FILE *flag = fopen(SMBITA_DATA_DIR "/qa_saves.txt", "r");
+    if (!flag) return;
+    const int enabled = fgetc(flag) == '1';
+    fclose(flag);
+    if (enabled) {
+        static const char folder[] = SMBITA_DATA_DIR "/qa_story_saves";
+        sceIoMkdir(folder, 0777);
+        userdata = SMBITA_DATA_DIR "/qa_story_saves/";
+    }
+}
+#else
 void smbita_test_userdata_root(const char *path){userdata=path;}
 #endif
 const char *pc_userdata_base(void){return userdata;}

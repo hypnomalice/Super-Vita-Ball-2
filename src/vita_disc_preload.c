@@ -6,18 +6,21 @@
 #include <psp2/io/fcntl.h>
 #include <psp2/kernel/threadmgr.h>
 #include <stdatomic.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 /* The original disc cache issues one 60 KiB preload at a time. Keep its
  * completion callback and all writes to game memory on the game thread. */
 #define PRELOAD_CHUNK_BYTES 0xF000u
-#define DISC_CACHE_LIMIT (12u * 1024u * 1024u)
+#define DISC_CACHE_LIMIT (16u * 1024u * 1024u)
 #define READY_MUSIC_CACHE_LIMIT (8u * 1024u * 1024u)
 #define STORY_AUDIO_CACHE_LIMIT (6u * 1024u * 1024u)
+#define STORY_SCENE_CACHE_LIMIT (7u * 1024u * 1024u)
 #define DISC_CACHE_CHUNK (128u * 1024u)
-#define STREAM_SLOTS 2u
-#define STREAM_HALF_BYTES (256u * 1024u)
+/* Two overlapping stereo tracks during fades, still 1 MiB in total. */
+#define STREAM_SLOTS 4u
+#define STREAM_HALF_BYTES (128u * 1024u)
 #define CACHE_STARTUP 3u
 
 /* In load order, based on the physical Vita's menu and Beginner Stage 1 traces.
@@ -25,7 +28,10 @@
 static const char *const cache_paths[] = {
     "snd/stream/avlogo_L.dsp", "snd/stream/avlogo_R.dsp", "bmp/bmp_adv.lz",
     "stgname/usa.str", "init/m_main.tpl",
-    "stage/st003.tpl", "ape/aiai_main.mta",
+    "stage/st003.tpl", "stage/st003.gma", "stage/STAGE003.lz", "bmp/bmp_sel.tpl",
+    "ape/aiai_sl.gma", "ape/aiai_sl.tpl", "ape/meemee_sl.gma", "ape/meemee_sl.tpl",
+    "ape/baby_sl.gma", "ape/baby_sl.tpl", "ape/gongon_sl.gma", "ape/gongon_sl.tpl",
+    "ape/aiai_main.mta",
     "snd/mkb/sel.samp", "snd/mkb/sel.sdir", "snd/mkb/sel.proj", "snd/mkb/sel.pool",
     "init/sel.lz", "bmp/bmp_sel2.tpl", "bg/bg_jun.tpl", "bg/bg_jun.gma",
     "snd/stream/sel_def_L.dsp", "snd/stream/sel_def_R.dsp",
@@ -37,6 +43,12 @@ static const char *const cache_paths[] = {
     /* Park and Pot can resume either track at a saved playback offset. */
     "snd/stream/yuenchi_L.dsp", "snd/stream/yuenchi_R.dsp",
     "snd/stream/nabe_L.dsp", "snd/stream/nabe_R.dsp",
+    /* Time-over cue. Its header reads otherwise stall the transition. */
+    "snd/stream/10min2_L.dsp", "snd/stream/10min2_R.dsp",
+    /* Opening World 1 assets, prefetched while the Story save screen is up. */
+    "bg/bg_tar2.tpl", "stage/st401.tpl", "stage/st401.gma", "bg/bg_tar2.gma",
+    "snd/stream/s1a_sng1_L.dsp", "snd/stream/s1a_sng1_R.dsp",
+    "snd/stream/sel_world_L.dsp", "snd/stream/sel_world_R.dsp",
     /* Start the measured late-opening cue first. Keep the opening cutscene's
      * immutable stereo tracks ready before AUTHOR needs synchronous reads. */
     "snd/stream_se/s01_001_l.dsp", "snd/stream_se/s01_001_r.dsp",
@@ -84,10 +96,17 @@ typedef struct {
 typedef struct {
     int index;
     unsigned lru;
+    uint32_t loop_start, loop_end;
+    bool at_wrap;
     StreamHalf half[2];
 } StreamSlot;
 static StreamSlot stream_slots[STREAM_SLOTS];
 static unsigned stream_lru_clock;
+/* A fading track or voice can evict sample data between the header and
+ * first music read. Retain loop addresses independently of the two banks. */
+typedef struct { int index; uint32_t start, end; } StreamLoop;
+static StreamLoop stream_loops[16];
+static unsigned stream_loop_next;
 static SceUID preload_fd = -1, preload_wake = -1, preload_thread = -1;
 static atomic_int preload_state;
 static atomic_bool preload_quit;
@@ -106,25 +125,30 @@ static struct {
 
 static void disc_cache_init(ISOArchive *archive) {
     cache_archive = archive;
+    memset(stream_loops, 0, sizeof stream_loops);
+    stream_loop_next = 0;
     cache_count = 0;
     atomic_store(&cache_started, false);
     atomic_store(&cache_ready_bytes, 0);
     atomic_store(&cache_phase,0);
     if (!archive || iso_archive_is_gamedata(archive)) return;
     atomic_store(&story_audio_requested, false);
-    uint32_t reserved[3] = {0};
+    uint32_t reserved[4] = {0};
     for (unsigned i = 0; i < sizeof cache_paths / sizeof cache_paths[0]; ++i) {
         int index = iso_path_to_index(archive, cache_paths[i]);
         const ISOFileEntry *entry = iso_get_file(archive, index);
         if (!entry || entry->is_directory || !entry->size) continue;
-        const int story_audio = !strncmp(cache_paths[i], "snd/stream_se/", sizeof("snd/stream_se/")-1);
-        const int ready_music = strstr(cache_paths[i], "yuenchi_") || strstr(cache_paths[i], "nabe_");
-        const unsigned budget = story_audio ? 2 : ready_music;
+        const int story_audio = !strncmp(cache_paths[i], "snd/stream_se/", sizeof("snd/stream_se/")-1) ||
+            strstr(cache_paths[i], "s1a_sng1_") || strstr(cache_paths[i], "sel_world_");
+        const int story_scene = strstr(cache_paths[i], "bg_tar2.") || strstr(cache_paths[i], "st401.");
+        const int ready_music = strstr(cache_paths[i], "yuenchi_") ||
+            strstr(cache_paths[i], "nabe_") || strstr(cache_paths[i], "10min2_");
+        const unsigned budget = story_scene ? 3 : story_audio ? 2 : ready_music;
         const uint32_t limit = story_audio ? STORY_AUDIO_CACHE_LIMIT :
-            ready_music ? READY_MUSIC_CACHE_LIMIT : DISC_CACHE_LIMIT;
+            story_scene ? STORY_SCENE_CACHE_LIMIT : ready_music ? READY_MUSIC_CACHE_LIMIT : DISC_CACHE_LIMIT;
         if (entry->size > limit - reserved[budget]) continue;
-        unsigned char *data = malloc(entry->size);
-        if (!data) continue;
+        unsigned char *data = story_scene ? NULL : malloc(entry->size);
+        if (!story_scene && !data) continue;
         CachedAsset *asset = &cache[cache_count++];
         asset->index = index;
         asset->size = entry->size;
@@ -133,9 +157,12 @@ static void disc_cache_init(ISOArchive *archive) {
         asset->phase = !strncmp(cache_paths[i],"stage/",6) ||
             !strncmp(cache_paths[i],"ape/",4) || strstr(cache_paths[i],"bg_jun2") ||
             strstr(cache_paths[i],"bmp_nml") || ready_music ? 1u : 0u;
-        /* Stage-select's measured st003 texture must be ready before game entry. */
-        if (!strcmp(cache_paths[i], "stage/st003.tpl")) asset->phase = 0;
-        if (story_audio) asset->phase = 2;
+        /* Mode Select assets must be ready before pressing Start. */
+        if (!strcmp(cache_paths[i], "stage/st003.tpl") ||
+            !strcmp(cache_paths[i], "stage/st003.gma") ||
+            !strcmp(cache_paths[i], "stage/STAGE003.lz") ||
+            strstr(cache_paths[i], "_sl.")) asset->phase = 0;
+        if (story_audio || story_scene) asset->phase = 2;
         if (!strncmp(cache_paths[i], "snd/stream/avlogo_", sizeof("snd/stream/avlogo_") - 1) ||
             !strcmp(cache_paths[i], "bmp/bmp_adv.lz")) asset->phase = CACHE_STARTUP;
         asset->failed=false;
@@ -225,6 +252,36 @@ static bool is_dsp_stream(const ISOArchive *archive, int index) {
            (ext[3] == 'p' || ext[3] == 'P');
 }
 
+/* Match sound.c's DSP nibble addresses and 32-byte rounding. Read the raw
+ * header before the DVD callback swaps it. Only the game thread owns these
+ * fields. The reader thread continues to see ordinary file ranges. */
+static uint32_t stream_dsp_offset(const unsigned char *p) {
+    uint32_t nibble = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+                      ((uint32_t)p[2] << 8) | p[3];
+    return 0x60u + ((nibble >> 1) & ~31u);
+}
+
+void smbita_disc_stream_header(ISOArchive *archive, int index, const void *header) {
+    if (archive != cache_archive || !header || !is_dsp_stream(archive, index)) return;
+    const ISOFileEntry *entry = iso_get_file(archive, index);
+    const unsigned char *p = header;
+    if (!entry || entry->size < 0x60u || !(p[12] || p[13])) return;
+    uint32_t start = stream_dsp_offset(p + 16), end = stream_dsp_offset(p + 20);
+    if (start >= end || end > entry->size) return;
+    unsigned count = sizeof stream_loops / sizeof stream_loops[0];
+    unsigned i = 0;
+    while (i < count && (!stream_loops[i].end || stream_loops[i].index != index)) ++i;
+    if (i == count) i = stream_loop_next++ % count;
+    stream_loops[i] = (StreamLoop){index, start, end};
+    for (unsigned s = 0; s < STREAM_SLOTS; ++s) {
+        StreamSlot *slot = &stream_slots[s];
+        if (slot->index != index) continue;
+        slot->loop_start = start;
+        slot->loop_end = end;
+        slot->at_wrap = false;
+    }
+}
+
 static void stream_schedule_half(StreamSlot *slot, unsigned hidx, int index,
                                  const ISOFileEntry *entry, uint32_t base) {
     if (!entry || base >= entry->size) return;
@@ -235,6 +292,13 @@ static void stream_schedule_half(StreamSlot *slot, unsigned hidx, int index,
     h->base = base;
     h->valid = 0;
     h->file_size = entry->size;
+    /* Don't leave a tiny last chunk that would be consumed in the same
+     * audio tick as the wrap. Split the last pair of reads evenly. */
+    if (slot->loop_end > base) {
+        uint32_t left = slot->loop_end - base;
+        if (left > STREAM_HALF_BYTES && left < STREAM_HALF_BYTES * 3u / 2u)
+            h->file_size = base + ((left / 2u + 31u) & ~31u);
+    }
     h->image_offset = entry->offset;
     atomic_store_explicit(&h->state, HALF_FILLING, memory_order_release);
     if (preload_wake >= 0) sceKernelSignalSema(preload_wake, 1);
@@ -273,10 +337,28 @@ static bool stream_cache_copy(ISOArchive *archive, int index, uint32_t offset,
             if (stream_slots[s].lru < slot->lru) slot = &stream_slots[s];
         }
         slot->index = index;
+        slot->loop_start = slot->loop_end = 0;
+        slot->at_wrap = false;
+        for (unsigned i = 0; i < sizeof stream_loops / sizeof stream_loops[0]; ++i) {
+            if (stream_loops[i].end && stream_loops[i].index == index) {
+                slot->loop_start = stream_loops[i].start;
+                slot->loop_end = stream_loops[i].end;
+                break;
+            }
+        }
     }
     slot->lru = ++stream_lru_clock;
 
     StreamHalf *first = stream_ready_at(slot, index, offset);
+    bool wrap = slot->at_wrap && offset == slot->loop_start;
+    slot->at_wrap = slot->loop_end && offset + bytes == slot->loop_end;
+    if (wrap && smbita_load_prof_enabled) {
+        char line[160];
+        int n = snprintf(line, sizeof line, "DSP_LOOP file=%.64s offset=%u bytes=%u ready=%d",
+                         iso_entry_name(archive, index), offset, bytes,
+                         first && bytes <= first->valid - (offset - first->base));
+        if (n > 0 && (size_t)n < sizeof line) smbita_frame_log_submit(line, (size_t)n);
+    }
     if (first) {
         uint32_t first_pos = offset - first->base;
         uint32_t first_bytes = first->valid - first_pos;
@@ -292,6 +374,10 @@ static bool stream_cache_copy(ISOArchive *archive, int index, uint32_t offset,
             if (bytes < length) memset((unsigned char *)dest + bytes, 0, length - bytes);
             StreamHalf *last = second_bytes ? second : first;
             uint32_t next_base = last->base + last->valid;
+            if (slot->loop_end && next_base >= slot->loop_end && last->base < slot->loop_end) {
+                if (slot->loop_start >= last->base) return true;
+                next_base = slot->loop_start;
+            }
             if (next_base < entry->size) {
                 unsigned other_index = (unsigned)(last - slot->half) ^ 1u;
                 StreamHalf *other = &slot->half[other_index];
@@ -399,6 +485,11 @@ static int preload_worker(SceSize argc, void *argv) {
                 }
             } else if ((next = disc_cache_next())) {
                 CachedAsset *asset = next;
+                if (!asset->data) asset->data = malloc(asset->size);
+                if (!asset->data) {
+                    asset->failed = true;
+                    continue;
+                }
                 uint32_t offset = atomic_load_explicit(&asset->published, memory_order_relaxed);
                 uint32_t bytes = asset->size - offset;
                 if (bytes > DISC_CACHE_CHUNK) bytes = DISC_CACHE_CHUNK;

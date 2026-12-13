@@ -187,3 +187,33 @@ int smbita_repeat_whale_blank(GXTexObj *obj, void *dest, unsigned w, unsigned h,
 
 '''+marker,1)
     return source
+
+REPEAT_EFFECT = r'''
+/* Repeat a stage-owned blank copy without rewriting identical CPU bytes.
+ * The source rectangle and clear flag come from the original GX commands. */
+__attribute__((no_profile_instrument_function))
+int smbita_repeat_effect_blank(GXTexObj *obj, void *dest, int clear) {
+    GxCore *gl = g_core;
+    if (!gl || !obj || !dest || !s_cp_w || !s_cp_h || !s_cp_dw || !s_cp_dh ||
+        s_copy_cpu_resample != 0 || !smbita_gxm_readback_unavailable ||
+        !smbita_gxm_readback_unavailable() || obj->tex_id < TC_ID_BASE) return 0;
+    const unsigned e = obj->tex_id - TC_ID_BASE;
+    const int w = s_cp_dw, h = s_cp_dh, cf = s_cp_fmt;
+    if (e >= TEXCOPY_MAX || obj->image_data != dest || s_tc[e].ptr != dest ||
+        s_tc[e].pending || !s_tc[e].empty_capture || !s_tc[e].tex ||
+        s_tc[e].copy_fmt != cf || s_tc[e].w != w || s_tc[e].h != h ||
+        obj->width != w || obj->height != h || s_tc[e].up_fmt != (int)obj->format ||
+        s_tc[e].up_w != w || s_tc[e].up_h != h) return 0;
+    s_tc[e].stamp = ++s_tc_stamp;
+    gx_flush_pending(gl);
+    int box[4];
+    pc_efb_rect_to_gl(s_cp_l, s_cp_t, s_cp_w, s_cp_h, &box[0], &box[1], &box[2], &box[3]);
+    if (box[2] < 1) box[2] = 1;
+    if (box[3] < 1) box[3] = 1;
+    if (clear) g_gpu->clear(box, s_copy_clear_rgba, s_copy_clear_z, 1);
+#ifdef __vita__
+    smbita_load_prof_efb_fallback((unsigned)box[2]*(unsigned)box[3], (unsigned)w*(unsigned)h);
+#endif
+    return 1;
+}
+'''

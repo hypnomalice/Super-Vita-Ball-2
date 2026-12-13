@@ -333,7 +333,7 @@ static void parse_disp_list(const struct GMAModel *model, const u8 *dl, u32 size
         for (unsigned c = 0; c < 4; ++c)
             identity_color &= s_postMult[c] == 1.0f && s_postAdd[c] == 0.0f;
     }
-    const int cacheable = !usePnMtx && size >= 3u && size <= (expanded ? 524288u : 65536u) &&
+    const int cacheable = !usePnMtx && size >= 3u && size <= (expanded ? 786432u : 65536u) &&
         (!col->useVtxColor || s_post_in_tev || (expanded && identity_color));
     SmbitaDlKey key = {0};
     u32 c_idx = SMBITA_DL_CACHE_SLOTS;
@@ -342,7 +342,7 @@ static void parse_disp_list(const struct GMAModel *model, const u8 *dl, u32 size
     unsigned reasons = 0, pn_slot = 0, pn_used = 0;
     if (audit) {
         if (usePnMtx) reasons |= 1u << DL_PN;
-        if (size > (expanded ? 524288u : 65536u)) reasons |= 1u << DL_BYTES;
+        if (size > (expanded ? 786432u : 65536u)) reasons |= 1u << DL_BYTES;
         if (col->useVtxColor && !s_post_in_tev) {
             reasons |= 1u << DL_VERTEX_COLOR;
             if (!identity_color) reasons |= 1u << DL_COLOR_NONIDENTITY;
@@ -737,9 +737,9 @@ static void smbita_warm_list(const struct GMAModel *model, const u8 *list, u32 b
 /* Warm the ordinary material's geometry without running material callbacks,
  * issuing draws, or walking animation state. Runtime-specific variants keep
  * their original cache keys and still have the regular fallback. */
-unsigned smbita_avdisp_warm_archive(const struct GMA *gma, unsigned gpu_bytes) {
+unsigned smbita_avdisp_warm_archive(const struct GMA *gma, unsigned gpu_bytes, unsigned input_bytes) {
     if (!gma || !smbita_gxm_alloc_static_vbo || !smbita_gxm_static_vbo_generation) return 0;
-    unsigned input_budget = 384u * 1024u;
+    unsigned input_budget = input_bytes;
     const int old_post = s_post_in_tev, old_multi = s_multi_tc;
     s_post_in_tev = 1;
     s_dl_warm_remaining = gpu_bytes;

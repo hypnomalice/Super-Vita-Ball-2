@@ -1,6 +1,7 @@
 /* Included in the GMA owner. Only a registered, byte-matched display list can
  * acquire a world_row. The scene owner clears these rows on archive reload. */
 #include <psp2/kernel/threadmgr.h>
+#include <psp2/io/dirent.h>
 #include "gx_texture_mips.h"
 typedef struct { unsigned first, count; } WorldModel;
 typedef struct { unsigned attrs, bits, two_sided, a, b, raw, first, count; } WorldShape;
@@ -220,40 +221,115 @@ static void world_atlas_open(void) {
     atlas_mip_levels = !memcmp(h, "NWA3", 4) ? 4u : 0u;
 }
 
-static FILE *world_geometry_file(const char *path,unsigned *length) {
-    FILE *f=fopen(path,"rb");
-    if (f) {
-        if (!fseek(f,0,SEEK_END)) {
-            long bytes=ftell(f);
-            if (bytes>=0 && !fseek(f,0,SEEK_SET)) { *length=(unsigned)bytes; return f; }
+typedef struct { char name[40]; unsigned offset, length; } SgpGeometryEntry;
+static SgpGeometryEntry *sgp_entries;
+static unsigned sgp_entry_count;
+static long sgp_file_end;
+static int sgp_index_state; /* 0 = unloaded, 1 = loaded, -1 = unavailable */
+static int loose_nwp_scanned, loose_nwp_overflow;
+static char loose_nwp_names[64][40];
+static unsigned loose_nwp_count;
+
+static void world_cache_reset(void) {
+    free(sgp_entries);
+    sgp_entries = NULL;
+    sgp_entry_count = 0;
+    sgp_file_end = 0;
+    sgp_index_state = 0;
+    loose_nwp_scanned = 0;
+    loose_nwp_overflow = 0;
+    loose_nwp_count = 0;
+}
+
+static int world_has_loose_nwp(const char *filename) {
+    if (!loose_nwp_scanned) {
+        loose_nwp_count = 0;
+        loose_nwp_overflow = 0;
+        SceUID dfd = sceIoDopen("ux0:data/SMBITA");
+        if (dfd >= 0) {
+            SceIoDirent ent;
+            memset(&ent, 0, sizeof ent);
+            while (sceIoDread(dfd, &ent) > 0) {
+                size_t len = strlen(ent.d_name);
+                if (len > 4 && len < sizeof loose_nwp_names[0] &&
+                    !strcmp(ent.d_name + len - 4, ".nwp")) {
+                    if (loose_nwp_count < 64u) {
+                        memcpy(loose_nwp_names[loose_nwp_count++], ent.d_name, len + 1);
+                    } else {
+                        loose_nwp_overflow = 1;
+                    }
+                }
+                memset(&ent, 0, sizeof ent);
+            }
+            sceIoDclose(dfd);
         }
-        fclose(f);
+        loose_nwp_scanned = 1;
     }
-    f=fopen("ux0:data/SMBITA/native-geometry.sgp","rb");
-    if (!f) return NULL;
-    typedef struct { char name[40]; unsigned offset,length; } GeometryEntry;
-    unsigned h[3];
-    GeometryEntry *entries=NULL;
-    const char *name=strrchr(path,'/');
-    if (!name || fread(h,1,sizeof h,f)!=sizeof h || memcmp(h,"SGP1",4) || !h[1] || h[1]>512) goto fail;
-    unsigned bytes=h[1]*sizeof(GeometryEntry);
-    entries=malloc(bytes);
-    if (!entries || fread(entries,1,bytes,f)!=bytes || world_crc32((unsigned char *)entries,bytes)!=h[2] ||
-        fseek(f,0,SEEK_END)) goto fail;
-    long end=ftell(f);
-    for (unsigned i=0;end>0 && i<h[1];++i) {
-        const GeometryEntry *e=entries+i;
-        if (strncmp(e->name,name+1,sizeof e->name)) continue;
-        if (e->offset<sizeof h+bytes || e->offset>(unsigned long)end ||
-            e->length>(unsigned long)end-e->offset || fseek(f,e->offset,SEEK_SET)) break;
-        *length=e->length;
-        free(entries);
-        return f;
-    }
-fail:
-    free(entries);
-    fclose(f);
+    if (loose_nwp_overflow) return 1;
+    for (unsigned i = 0; i < loose_nwp_count; ++i)
+        if (!strcmp(loose_nwp_names[i], filename)) return 1;
+    return 0;
+}
+
+static const SgpGeometryEntry *world_find_sgp_entry(const char *filename) {
+    for (unsigned i = 0; i < sgp_entry_count; ++i)
+        if (!strncmp(sgp_entries[i].name, filename, sizeof sgp_entries[i].name))
+            return sgp_entries + i;
     return NULL;
+}
+
+static FILE *world_geometry_file(const char *path,unsigned *length) {
+    const char *name=strrchr(path,'/');
+    if (!name || world_has_loose_nwp(name+1)) {
+        FILE *f=fopen(path,"rb");
+        if (f) {
+            if (!fseek(f,0,SEEK_END)) {
+                long bytes=ftell(f);
+                if (bytes>=0 && !fseek(f,0,SEEK_SET)) { *length=(unsigned)bytes; return f; }
+            }
+            fclose(f);
+        }
+    }
+    if (!name || sgp_index_state<0) return NULL;
+    const SgpGeometryEntry *hit=NULL;
+    if (sgp_index_state==1) {
+        hit=world_find_sgp_entry(name+1);
+        if (!hit) return NULL;
+    }
+    FILE *f=fopen("ux0:data/SMBITA/native-geometry.sgp","rb");
+    if (!f) { sgp_index_state=-1; return NULL; }
+    if (sgp_index_state==0) {
+        unsigned h[3];
+        SgpGeometryEntry *entries=NULL;
+        if (fread(h,1,sizeof h,f)!=sizeof h || memcmp(h,"SGP1",4) || !h[1] || h[1]>512) goto sgp_fail;
+        unsigned bytes=h[1]*sizeof(SgpGeometryEntry);
+        entries=malloc(bytes);
+        if (!entries || fread(entries,1,bytes,f)!=bytes || world_crc32((unsigned char *)entries,bytes)!=h[2] ||
+            fseek(f,0,SEEK_END)) goto sgp_fail;
+        long end=ftell(f);
+        if (end<=0) goto sgp_fail;
+        sgp_entries=entries;
+        sgp_entry_count=h[1];
+        sgp_file_end=end;
+        sgp_index_state=1;
+        hit=world_find_sgp_entry(name+1);
+        if (!hit) { fclose(f); return NULL; }
+        goto sgp_seek;
+    sgp_fail:
+        free(entries);
+        fclose(f);
+        sgp_index_state=-1;
+        return NULL;
+    }
+sgp_seek:;
+    unsigned min_off=12u+sgp_entry_count*sizeof(SgpGeometryEntry);
+    if (hit->offset<min_off || hit->offset>(unsigned long)sgp_file_end ||
+        hit->length>(unsigned long)sgp_file_end-hit->offset || fseek(f,hit->offset,SEEK_SET)) {
+        fclose(f);
+        return NULL;
+    }
+    *length=hit->length;
+    return f;
 }
 
 static int world_read_body(FILE *file,unsigned char *body,size_t bytes,int slot,unsigned serial);
@@ -313,7 +389,10 @@ void smbita_world_background(struct GMA *owner,const char *stem) {
         smbita_scene_cache_invalidate();
     world_geometry_release(&backdrop_geometry);
     backdrop_owner=NULL;
-    if (!world_scene_enabled() || !owner || !stem) return;
+    if (!world_scene_enabled() || !owner || !stem) {
+        world_cancel(1);
+        return;
+    }
     backdrop_owner=owner;
     backdrop_key=smbita_world_prefetch_background(stem);
     smbita_world_stream_poll();
@@ -335,10 +414,10 @@ void smbita_world_load_stage(unsigned stage) {
     if (world_stage) {
         char path[80];
         snprintf(path,sizeof path,"ux0:data/SMBITA/world-%03u.nwp",world_stage);
-        /* The stage archive also owns the native shadow receiver ranges.
-         * Publish them before the game builds its first model packets. */
-        world_open(&stage_geometry,path,world_stage,-1,0);
+        world_request(0,world_stage,path);
         world_atlas_open();
+    } else {
+        world_cancel(0);
     }
 }
 

@@ -155,4 +155,8 @@ static inline void smbita_hitch_span_end(SmbitaLoadPhase phase, uint64_t started
     smbita_hitch_span(phase, sceKernelGetSystemTimeWide() - started);
 }
 
+typedef struct { uint64_t start; unsigned vertex_bytes; } SmbitaStoryDrawProbe;
+SmbitaStoryDrawProbe smbita_story_draw_begin(void);
+void smbita_story_draw_end(const char *component, SmbitaStoryDrawProbe probe);
+
 #endif

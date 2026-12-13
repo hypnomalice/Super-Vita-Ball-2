@@ -63,6 +63,7 @@ typedef struct {
     int depth_func;
     int depth_upd;
     float ambient[3];
+    float shape_base_amb[3];
     int acmp[4];
     const GxmTexture *retained_texture;
     uint8_t fog_type;
@@ -121,6 +122,19 @@ extern unsigned smbita_gx_zgx_texmtx2_mask(void) __attribute__((weak));
 extern unsigned smbita_gx_zgx_specular_coords(void);
 extern void smbita_gx_zgx_specular_matrices(float matrices[4][16]);
 void render_end_frame(void);
+
+static void zgx_shape_base_ambient(const void *shape, float out[3]) {
+    const uint8_t *raw = (const uint8_t *)shape;
+    uint32_t flags = 0;
+    memcpy(&flags, raw, sizeof flags);
+    if (flags & (1u << 3)) {
+        out[0] = raw[8] * (1.0f / 255.0f);
+        out[1] = raw[9] * (1.0f / 255.0f);
+        out[2] = raw[10] * (1.0f / 255.0f);
+    } else {
+        out[0] = out[1] = out[2] = 1.0f;
+    }
+}
 
 void smbita_gxm_zgx_invalidate(void) {
     ++zgx.tex_gen;
@@ -268,11 +282,29 @@ static void zgx_record_draw(VertEntry *ve, FragEntry *fe, SceGxmFragmentProgram 
     memcpy(zd->mat, t->mat, sizeof zd->mat);
     memcpy(zd->amb, t->amb, sizeof zd->amb);
 
-    /* Pre-compute ambient scale factor if captured s_ambient > 0 */
+    /* Pre-compute ambient scale factor directly from the GMA shape header so
+     * pulsing-ambient stages (e.g. Electric) stay scalable even when a channel
+     * of captured s_ambient is 0.0f. Fall back to non-scalable if a draw wrote
+     * an unexpected GXSetChanAmbColor value. */
     zd->amb_scalable = 1;
-    for (unsigned ch = 0; ch < 3u; ++ch) {
-        if (e->ambient[ch] > 1e-4f) zd->base_amb[ch] = zd->amb[ch] / e->ambient[ch];
-        else { zd->base_amb[ch] = 0.0f; zd->amb_scalable = 0; }
+    if (!ve->u_amb) {
+        zd->base_amb[0] = zd->base_amb[1] = zd->base_amb[2] = 0.0f;
+    } else {
+        for (unsigned ch = 0; ch < 3u; ++ch) {
+            float expected = e->shape_base_amb[ch] * e->ambient[ch];
+            if (expected < 0.0f) expected = 0.0f;
+            else if (expected > 1.0f) expected = 1.0f;
+            float diff = zd->amb[ch] - expected;
+            if (diff < 0.0f) diff = -diff;
+            if (diff <= 0.01f) {
+                zd->base_amb[ch] = e->shape_base_amb[ch];
+            } else if (e->ambient[ch] > 1e-4f) {
+                zd->base_amb[ch] = zd->amb[ch] / e->ambient[ch];
+            } else {
+                zd->base_amb[ch] = 0.0f;
+                zd->amb_scalable = 0;
+            }
+        }
     }
     if (!zd->amb_scalable) e->amb_scalable = 0;
 
@@ -375,6 +407,7 @@ static void zgx_capture_begin_impl(const void *shape, const float ambient[3],
     e->is_deform = (uint8_t)(is_deform != 0);
     memcpy(e->acmp, dc->acmp, sizeof e->acmp);
     memcpy(e->ambient, ambient, sizeof e->ambient);
+    zgx_shape_base_ambient(shape, e->shape_base_amb);
     e->fog_type = fog_t;
     zgx.capturing = e;
 }
@@ -423,12 +456,14 @@ static void zgx_upload_vertex_uniforms(const VertEntry *ve, void *vb,
     if (ve->u_mat) zgx_write_f32(vb, zd->v_mat_off, ve->u_mat, zd->mat, 4u);
     if (ve->u_amb) {
         if (amb_changed) {
-            float live_amb[4] = {
-                zd->base_amb[0] * ambient[0],
-                zd->base_amb[1] * ambient[1],
-                zd->base_amb[2] * ambient[2],
-                zd->amb[3]
-            };
+            float live_amb[4];
+            for (unsigned ch = 0; ch < 3u; ++ch) {
+                float v = zd->base_amb[ch] * ambient[ch];
+                if (v < 0.0f) v = 0.0f;
+                else if (v > 1.0f) v = 1.0f;
+                live_amb[ch] = v;
+            }
+            live_amb[3] = zd->amb[3];
             zgx_write_f32(vb, zd->v_amb_off, ve->u_amb, live_amb, 4u);
         } else {
             zgx_write_f32(vb, zd->v_amb_off, ve->u_amb, zd->amb, 4u);
@@ -665,7 +700,8 @@ static int zgx_draws_mergeable(const ZeroGxDraw *a, const ZeroGxDraw *b) {
     if (a->prim != GXD_TRISTRIP && a->prim != GXD_TRIANGLES && a->prim != GXD_QUADS)
         return 0;
     if (memcmp(a->mat, b->mat, sizeof a->mat) != 0 ||
-        memcmp(a->amb, b->amb, sizeof a->amb) != 0)
+        memcmp(a->amb, b->amb, sizeof a->amb) != 0 ||
+        memcmp(a->base_amb, b->base_amb, sizeof a->base_amb) != 0)
         return 0;
     if (a->frag_bytes && memcmp(a->frag_blob, b->frag_blob, a->frag_bytes) != 0)
         return 0;
