@@ -14,9 +14,6 @@
 #include "vita_controls.h"
 #include "vita_touch_ui.h"
 #include "vita_cheats.h"
-#ifndef SMBITA_USE_GXM
-#include "gx_program.h"
-#else
 #include "iso.h"
 #include "vita_disc_preload.h"
 #include "vita_render_jobs.h"
@@ -24,16 +21,12 @@
 #include "gx_texture_cache.h"
 #include "vita_dev_menu.h"
 #include "vita_play_clock.h"
-#endif
 #include "gx_vitagl.h"
 
 #ifdef __vita__
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/threadmgr.h>
 #include <psp2/power.h>
-#ifndef SMBITA_USE_GXM
-#include <vitaGL.h>
-#endif
 #endif
 
 /* Decompiled Main Game entry point (main_loop/main_loop.c) and runtime init. */
@@ -519,14 +512,6 @@ int input_controller_type(void) {
     return 3;
 }
 
-#ifndef SMBITA_USE_GXM
-void __wrap_draw_ui(void)
-{
-    smbita_touch_ui_begin();
-    __real_draw_ui();
-}
-#endif
-
 int smbita_boot_main_game(FILE *log, const char *iso_path) {
     if (log) {
         fprintf(log, "SMBITA Main Game boot starting (iso=%s)\n", iso_path);
@@ -571,13 +556,6 @@ int smbita_boot_main_game(FILE *log, const char *iso_path) {
     }
     if (log) fputs("SMBITA game ISO validated\n", log);
 
-#ifndef SMBITA_USE_GXM
-    if (smbita_vgl_init(log) != 0) {
-        if (log) fprintf(log, "FATAL: VitaGL init failed\n");
-        return 12;
-    }
-#endif
-
     smbita_gx_set_report(log);
 #ifdef SMBITA_USE_GXM
     /* Optional immutable cache is read once before graphics/audio/game entry.
@@ -593,12 +571,6 @@ int smbita_boot_main_game(FILE *log, const char *iso_path) {
     smbita_prepare_boot_art(platform_get_iso_archive(), log);
     runtime_diagnostic_log = log;
     atexit(finish_runtime_diagnostics);
-#endif
-
-#if defined(__vita__) && !defined(SMBITA_USE_GXM)
-    /* Zero-lag analog feel: vglUseTripleBuffering(GL_FALSE) is now set before
-     * vglInitExtended() in gx_program.c; disable vblank stall here too. */
-    vglWaitVblankStart(GL_FALSE);
 #endif
 
     if (!audio_init()) {

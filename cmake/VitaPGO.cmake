@@ -1,5 +1,5 @@
-if(NOT SMBITA_BOOT_GAME OR NOT SMBITA_USE_GXM OR NOT CMAKE_C_COMPILER_ID STREQUAL "GNU")
-    message(FATAL_ERROR "Vita PGO requires the GCC/GXM Main Game build")
+if(NOT CMAKE_C_COMPILER_ID STREQUAL "GNU")
+    message(FATAL_ERROR "Vita PGO requires GCC")
 endif()
 
 set(_profile_dir "${CMAKE_BINARY_DIR}/pgo-data")
@@ -22,11 +22,9 @@ else()
     message(FATAL_ERROR "SMBITA_PGO must be OFF, GENERATE, or USE")
 endif()
 
-foreach(_target IN ITEMS smbita_game smbita_sdk smbita_gx_core smbita_gx_vitagl)
+foreach(_target IN ITEMS smbita_game smbita_sdk smbita_gx_core smbita_gxm)
     target_compile_options(${_target} PRIVATE ${_profile_flags})
     if(SMBITA_PGO STREQUAL "USE")
-        # These data-only or unlinked archive members have no records in the
-        # Main Game executable. Keep missing records fatal for measured code.
         get_target_property(_sources ${_target} SOURCES)
         foreach(_source IN LISTS _sources)
             if(EXISTS "${_profile_dir}/smbita-training-summary.json")
@@ -36,7 +34,6 @@ foreach(_target IN ITEMS smbita_game smbita_sdk smbita_gx_core smbita_gx_vitagl)
             if(_source MATCHES "/(mathutil_tables_gen|data_init_gen|font_defs_gen|DEMOFont|ape_face|lens_flare2|rc_names)\\.c$")
                 set_property(SOURCE "${_source}" APPEND PROPERTY COMPILE_OPTIONS -Wno-error=missing-profile)
             elseif(_source MATCHES "/(mini_ranking|adv|memcard_mkb2|musyx_shim|sel_ngc(_option|_sprite)?|scen_(disp|stage)|pause_menu|hud|rend_efc_(wormhole|mirror|ripple))\\.c$")
-                # Training predates these generated frontend paths.
                 set_property(SOURCE "${_source}" APPEND PROPERTY COMPILE_OPTIONS -fno-profile-use)
             endif()
         endforeach()

@@ -1,12 +1,21 @@
-"""Compile the actual GX decoder and GXM uploader into a local asset converter.
-
-GPU calls are recording stubs; conversion code is extracted unchanged. Generated
-data stays outside the repository. The cache version follows all conversion inputs.
-"""
-import ctypes,hashlib,subprocess
+"""Compute the texture cache version hash from the GX decoder and GXM uploader."""
+import ctypes, hashlib, re, subprocess
 from pathlib import Path
-from check_draw_reuse import function
-ROOT=Path(__file__).resolve().parents[1]
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def function(source, name):
+    match = re.search(r"^(?:static )?[\w *]+\b" + name + r"\([^;]+?\)\s*\{", source, re.M)
+    if not match:
+        raise ValueError("Function boundary changed: " + name)
+    begin = source.index("{", match.start())
+    end = begin + 1
+    depth = 1
+    while depth:
+        depth += (source[end] == "{") - (source[end] == "}")
+        end += 1
+    return source[match.start() : end]
 
 def inputs(pc):
     core=(pc/'src/render/gx_core.c').read_text()
