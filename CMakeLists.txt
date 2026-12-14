@@ -47,27 +47,34 @@ if(SMBITA_RELEASE_PROFILE)
 endif()
 
 add_executable(smbita
-    src/vita_main.c
-    src/gc_memory.c
-    src/vita_game_boot.c
-    src/vita_controls.c
-    src/vita_touch.c
-    src/vita_boot_status.c
-    src/vita_boot_art.c
-    src/vita_boot_loading.c
-    src/vita_disc_preload.c
-    src/vita_game_data.c
-    src/vita_render_jobs.c
-    src/vita_dev_menu.c
-    src/vita_cheats.c
-    src/abi_check.c
+    src/vita/vita_main.c
+    src/vita/gc_memory.c
+    src/vita/vita_game_boot.c
+    src/vita/vita_controls.c
+    src/vita/vita_touch.c
+    src/vita/vita_boot_status.c
+    src/vita/vita_boot_art.c
+    src/vita/vita_boot_loading.c
+    src/vita/vita_disc_preload.c
+    src/vita/vita_game_data.c
+    src/vita/vita_render_jobs.c
+    src/vita/vita_dev_menu.c
+    src/vita/vita_cheats.c
+    src/vita/abi_check.c
 )
 
-set_source_files_properties(src/vita_boot_loading.c src/vita_dev_menu.c src/vita_cheats.c PROPERTIES
+set_source_files_properties(src/vita/vita_boot_loading.c src/vita/vita_dev_menu.c src/vita/vita_cheats.c PROPERTIES
     INCLUDE_DIRECTORIES "${SMBITA_DECOMP_DIR}/include")
 
+set(SMBITA_SRC_INCLUDES
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/vita"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/gxm"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/scene"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/audio"
+)
+
 target_include_directories(smbita PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    ${SMBITA_SRC_INCLUDES}
     "${SMBITA_PC_DIR}/third_party/stb"
     "${SMBITA_PC_DIR}/include"
     "${SMBITA_PC_DIR}/src/render"
@@ -91,7 +98,7 @@ if(NOT _livearea_revision_match)
     message(FATAL_ERROR "LiveArea template.xml requires a numeric content-rev")
 endif()
 if(SMBITA_LIVEAREA_REFRESH_ON_BOOT)
-    target_sources(smbita PRIVATE src/vita_livearea.c)
+    target_sources(smbita PRIVATE src/vita/vita_livearea.c)
     target_compile_definitions(smbita PRIVATE SMBITA_LIVEAREA_REFRESH_ON_BOOT=1
         SMBITA_LIVEAREA_REVISION="${CMAKE_MATCH_1}" SMBITA_TITLE_ID="${VITA_TITLEID}")
     target_link_libraries(smbita PRIVATE SceSysmodule_stub SceLiveArea_stub_weak)

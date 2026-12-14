@@ -1,28 +1,16 @@
-/* Direct native PS Vita sceGxm + vitaShaRK specialized-shader backend
- * implementing upstream gx_gpu.h (zero libvitaGL dependency). */
-#include "gx_gpu.h"
-#include "gx_alpha.h"
-#include "gx_texture_mips.h"
-#include "gx_bounds.h"
-#include "gx_render_policy.h"
-#include "gx_texture_cache.h"
-#include "gx_particle_batch.h"
-#include <malloc.h>
-#include "vita_render_jobs.h"
-#include "vita_disc_preload.h"
-typedef struct GxmTexture GxmTexture;
-#include "gx_gxm_thread_state.h"
+/* Native PS Vita sceGxm + vitaShaRK backend implementing upstream gx_gpu.h. */
+#include "gxm_internal.h"
+
 #pragma weak smbita_game_data_bytes
 #pragma weak smbita_render_job_hits
 extern int smbita_present_shader_loading(uint32_t *pixels, unsigned pitch) __attribute__((weak));
 int smbita_fidelity_scene_enabled;
-int smbita_gear_packet_mode;
 int smbita_prepared_gma_stage;
-#include "gx_scene_quality.h"
 static unsigned smbita_scene_quality;
 static uint16_t smbita_scene_quality_stages[1000];
 extern int16_t current_stage_id __attribute__((weak));
 static int material_shader_unavailable;
+
 unsigned smbita_scene_quality_for_stage(unsigned stage) {
     if (stage < sizeof smbita_scene_quality_stages / sizeof *smbita_scene_quality_stages &&
         smbita_scene_quality_stages[stage])
@@ -33,29 +21,27 @@ unsigned smbita_scene_quality_mask(void) {
     if (rt_enabled) return 0;
     return smbita_scene_quality_for_stage(&current_stage_id ? (unsigned)current_stage_id : 0);
 }
-extern unsigned smbita_prepared_gma_hits __attribute__((weak));
-static int gear_scope;
-static int gear_accept, gear_sequence;
-static void gear_drain(void);
-static void gear_shutdown(void);
-static void gear_report(void);
 
+extern unsigned smbita_prepared_gma_hits __attribute__((weak));
 static const void *particle_models[16];
-static unsigned particle_model_count,particle_prepared,particle_fallback;
-static unsigned particle_rejections[PARTICLE_REASONS],particle_saved;
+unsigned particle_model_count;
+static unsigned particle_prepared, particle_fallback;
+static unsigned particle_rejections[PARTICLE_REASONS], particle_saved;
 static uint64_t particle_prepare_us;
 static int particle_enabled;
-static unsigned native_3d_draws,native_ui_draws,reduced_ui_draws;
-static int native_packets_enabled;
-static int native_packet_stage;
-static unsigned native_packet_hits, native_packet_misses, native_packet_blobs;
-static int dev_stage_barrier;
-int smbita_gxm_set_native_packets(int stage_id) {
-    int old=native_packets_enabled;
-    native_packet_stage=stage_id;
-    native_packets_enabled=stage_id>0;
+static unsigned native_3d_draws, native_ui_draws, reduced_ui_draws;
+int native_packets_enabled;
+int native_packet_stage;
+unsigned native_packet_hits, native_packet_misses, native_packet_blobs;
+int dev_stage_barrier;
+
+int rt_raw_set_native_packets(int stage_id) {
+    int old = native_packets_enabled;
+    native_packet_stage = stage_id;
+    native_packets_enabled = stage_id > 0;
     return old;
 }
+
 extern unsigned smbita_material_cache_hits __attribute__((weak));
 extern unsigned smbita_material_cache_misses __attribute__((weak));
 extern unsigned smbita_material_cache_fallbacks __attribute__((weak));
@@ -81,236 +67,39 @@ extern void smbita_world_resident_vertices(unsigned out[2]) __attribute__((weak)
 extern void smbita_town_select(int enabled) __attribute__((weak));
 extern unsigned smbita_town_stats[2] __attribute__((weak));
 extern int g_smbita_actor_reference __attribute__((weak));
-void smbita_gxm_particle_register(const void *model) {
-    for(unsigned i=0;i<particle_model_count;++i)if(particle_models[i]==model)return;
-    if(model && particle_model_count<16)particle_models[particle_model_count++]=model;
+
+void rt_raw_particle_register(const void *model) {
+    for (unsigned i = 0; i < particle_model_count; ++i) if (particle_models[i] == model) return;
+    if (model && particle_model_count < 16) particle_models[particle_model_count++] = model;
 }
-int smbita_gxm_particle_registered(const void *model) {
-    for(unsigned i=0;i<particle_model_count;++i)if(particle_models[i]==model)return 1;
+int rt_raw_particle_registered(const void *model) {
+    for (unsigned i = 0; i < particle_model_count; ++i) if (particle_models[i] == model) return 1;
     return 0;
 }
-#include "gx_cg_gen.h"
-#include "gx_vitagl.h"
-#include "vita_config.h"
-#include "vita_load_prof.h"
-
-#include <psp2/display.h>
-#include <psp2/gxm.h>
-#include <psp2/kernel/processmgr.h>
-#include <psp2/kernel/sysmem.h>
-#include <psp2/kernel/threadmgr.h>
-#include <vitashark.h>
-
-#include <math.h>
-#include <stdatomic.h>
-#include <stdlib.h>
-#include <string.h>
-#include <stddef.h>
-#include "gx_uniform_plan.h"
-
-#define FB_COUNT 3u
-#define FB_W SMBITA_SCREEN_WIDTH
-#define FB_H SMBITA_SCREEN_HEIGHT
-#define FB_STRIDE ((FB_W + 63u) & ~63u)
-
-#define DYN_RING_SLOTS 3u
-#define DYN_VERTS_PER_SLOT 98304u
-#define GXM_INDEX_VERTICES 65536u
-#define STATIC_VBO_BYTES (12u * 1024u * 1024u)
-#define STATIC_BOUNDS_CAP 4096u
-#define TEX_HEAP_BYTES (48u * 1024u * 1024u)
-#define BG_DEFAULT_W 720u
-#define BG_DEFAULT_H 408u
-
-static void flush_batch(void);
-static void flush_vertex_batch(void);
-static void platform_flush(void);
-static void zgx_init_minimap_shader(void);
-void smbita_gxm_zgx_invalidate(void);
-
-#define VERT_CACHE_CAP 256u
-#define FRAG_CACHE_CAP 512u
-#define BLEND_VARIANTS_CAP 64u
-#define BLEND_KEY_NO_COLOR_WRITES (1u << 31)
-#define DEFER_FREE_CAP 256u
-#define DEFER_RING 8u
-
-typedef enum {
-    DIAG_OFF, DIAG_BASELINE, DIAG_LINEAR32, DIAG_SWIZZLED32,
-    DIAG_NO_ALPHA_TEST, DIAG_HALF_3D, DIAG_SOLID_3D, DIAG_MENU_BACKGROUND, DIAG_NO_MENU_DIM
-} GxmDiagnosticMode;
 
 static const char *const diagnostic_modes[] = {
     "off", "baseline", "linear32", "swizzled32", "no-alpha-test", "half-3d", "solid-3d", "menu-background",
     "no-menu-dim"
 };
 
-static struct {
-    GxmDiagnosticMode mode;
-    FILE *log;
-    unsigned trace_frames[8], trace_count, pass, draw_3d, dropped;
-    unsigned stage_trace, stage_trace_frames;
-    int trace_current;
-    int mask_menu_dim_color;
-    uint64_t end_scene_us, display_queue_us;
-} diagnostic;
+GxmDiagnosticState diagnostic;
+int main_game_render;
+unsigned safe_scene_draws;
 
-enum { STAGE_RENDER_NORMAL, STAGE_RENDER_ALPHA_OFF, STAGE_RENDER_SOLID, STAGE_RENDER_SAFE_ALPHA };
-typedef struct {
-    const char *name;
-    unsigned windows, render;
-} StagePass;
-
-static const StagePass stage_passes[] = {
-    {"warmup", 4, STAGE_RENDER_NORMAL},
-    {"baseline-first", 5, STAGE_RENDER_NORMAL},
-    {"alpha-off", 5, STAGE_RENDER_ALPHA_OFF},
-    {"baseline-middle", 5, STAGE_RENDER_NORMAL},
-    {"solid", 5, STAGE_RENDER_SOLID},
-    {"baseline-last", 5, STAGE_RENDER_NORMAL},
-    {"complete", 0, STAGE_RENDER_NORMAL},
-};
-
-static const StagePass alpha_passes[] = {
-    {"warmup", 4, STAGE_RENDER_NORMAL},
-    {"baseline-first", 6, STAGE_RENDER_NORMAL},
-    {"safe-alpha", 8, STAGE_RENDER_SAFE_ALPHA},
-    {"baseline-last", 6, STAGE_RENDER_NORMAL},
-    {"complete", 0, STAGE_RENDER_SAFE_ALPHA},
-};
-
-static const StagePass alpha_live_passes[] = {
-    {"optimized", 0, STAGE_RENDER_SAFE_ALPHA},
-};
-
-static struct {
-    const StagePass *passes;
-    unsigned pass, windows, draws, alpha_elided, alpha_kept, blend_elided;
-    unsigned alpha_zero, alpha_white, alpha_fast;
-    int enabled, menu, live, active, whole_window, stage_id, in_stage1;
-} stage_probe;
-static int main_game_render;
-static unsigned safe_scene_draws;
-
-void smbita_gxm_diagnostic_menu_pass(unsigned pass) {
+void rt_raw_diagnostic_menu_pass(unsigned pass) {
     flush_batch();
     diagnostic.pass = pass;
 }
 
-
-void smbita_gxm_diagnostic_dim_quad(int active) {
+void rt_raw_diagnostic_dim_quad(int active) {
     if (diagnostic.mode != DIAG_NO_MENU_DIM) return;
-    /* GXEnd leaves quads pending. Submit on both sides of the mask change. */
     if (!rt_enabled) render_end_frame();
     flush_batch();
     diagnostic.mask_menu_dim_color = active;
 }
 
-typedef struct GpuMem {
-    SceUID uid;
-    void *ptr;
-    size_t size;
-    uint32_t usse_offset;
-    int kind; /* 0=normal, 1=v_usse, 2=f_usse */
-} GpuMem;
-
-typedef struct OverflowVertices {
-    GpuMem memory;
-    struct OverflowVertices *next;
-} OverflowVertices;
-
-/* Simple coalescing free-list allocator over a single 48 MiB GPU-mapped texture heap. */
-typedef struct TexBlock {
-    size_t offset;
-    size_t size;
-    int used;
-    struct TexBlock *next;
-} TexBlock;
-
-struct GxmTexture {
-    SceGxmTexture gxm_tex;
-    void *data;
-    size_t offset;
-    size_t bytes;
-    int w, h, mips, is_swizzled;
-    SceGxmTextureFormat fmt;
-    uint8_t min_alpha;
-    SceGxmTextureAddrMode wrap_u, wrap_v;
-    uint8_t wrap_known, filter_state;
-    uint16_t failed_filters;
-    unsigned revision;
-    unsigned last_copy_frame;
-    /* Optional offscreen RT for copy_tex targets */
-    SceGxmRenderTarget *rt;
-    SceGxmColorSurface surf;
-    uint8_t rt_sampler_pending, rt_wrap_known, rt_filter_state, rt_async_handle;
-    SceGxmTextureAddrMode rt_wrap_u, rt_wrap_v;
-    atomic_bool rt_upload_pending;
-    struct GxmTexture *next;
-};
-
-typedef struct { UniformPlan plan; unsigned words,frame,a,b; void *buffer; } SharedUniforms;
-typedef struct { unsigned projection,lighting,fog; } UniformTags;
-
-typedef struct {
-    int used;
-    uint64_t hash;
-    GxVertKey key;
-    SceGxmProgram *prog;
-    SceGxmShaderPatcherId id;
-    SceGxmVertexProgram *vprog;
-    const SceGxmProgramParameter *u_proj, *u_mv, *u_nrm;
-    const SceGxmProgramParameter *u_texmtx[8], *u_post[8];
-    const SceGxmProgramParameter *u_mat, *u_amb;
-    const SceGxmProgramParameter *u_lpos, *u_ldir, *u_lcos, *u_ldist, *u_lcol;
-    uint32_t n_lpos, n_ldir, n_lcos, n_ldist, n_lcol;
-    uint8_t texmtx_mask, post_mask;
-    unsigned vertex_copy_bytes;
-    UniformPlan uniforms;
-    SharedUniforms shared;
-} VertEntry;
-
-typedef struct {
-    uint32_t blend_key;
-    const VertEntry *ve;
-    SceGxmFragmentProgram *fprog;
-} BlendVariant;
-
-typedef struct {
-    int used;
-    uint64_t hash;
-    uint64_t binary_hash;
-    GxFragKey key;
-    SceGxmProgram *prog;
-    SceGxmShaderPatcherId id;
-    const SceGxmProgramParameter *u_tev_c0, *u_tev_c1, *u_acmp_ref, *u_efb_scale;
-    const SceGxmProgramParameter *u_reg, *u_konst, *u_imtx, *u_fog, *u_fog_color;
-    uint32_t n_reg, n_konst, n_imtx;
-    const SceGxmProgramParameter *u_texsize[8];
-    uint8_t tex_mask;
-    uint8_t texsize_mask;
-    uint8_t has_unifs;
-    BlendVariant blends[BLEND_VARIANTS_CAP];
-    unsigned n_blends;
-    UniformPlan uniforms;
-    SharedUniforms shared;
-} FragEntry;
-
-typedef struct {
-    void *fb_addr;
-    unsigned frame;
-} DisplayCbData;
-
-typedef struct {
-    const void *vertices;
-    unsigned count;
-    SmbitaBounds bounds;
-    unsigned all_vertex_alpha_one;
-} StaticBounds;
-
 static atomic_uint display_callback_frame;
 static atomic_uint display_set_errors;
-static int rigid_audit_requested;
 static unsigned whale_capture_skip;
 unsigned smbita_world_benchmark_stage;
 unsigned smbita_backdrop_benchmark_stage;
@@ -321,171 +110,10 @@ unsigned smbita_terrain_minimap_stage;
 unsigned smbita_world_atlas_stage;
 int smbita_world_atlas_all;
 
-static struct {
-    FILE *report;
-    int ready;
-    int in_scene;
-    int frame_open;
-    int vsync;
-    atomic_uint errors;
-    unsigned draws;
-    uint64_t tex_bytes;
-
-    /* GXM core objects */
-    SceGxmContext *ctx;
-    void *ctx_host_mem;
-    GpuMem vdm_ring, vtx_ring, frag_ring, usse_ring;
-    SceGxmRenderTarget *rt;
-    GpuMem fb_mem[FB_COUNT];
-    SceGxmColorSurface fb_surf[FB_COUNT];
-    SceGxmSyncObject *fb_sync[FB_COUNT];
-    unsigned fb_front, fb_back;
-    volatile unsigned *fragment_notify;
-    unsigned parameter_mib, queue_stalls, queue_tested, queue_gpu_pending;
-    GpuMem depth_mem;
-    SceGxmDepthStencilSurface depth_surf;
-
-    /* Shader patcher */
-    SceGxmShaderPatcher *patcher;
-    GpuMem patch_buf, patch_vusse, patch_fusse;
-    size_t patch_buf_pos, patch_vusse_pos, patch_fusse_pos;
-
-    /* Built-in clear & blit shaders */
-    SceGxmProgram *clear_vp_raw, *clear_fp_raw;
-    SceGxmShaderPatcherId clear_vid, clear_fid;
-    SceGxmVertexProgram *clear_vprog;
-    SceGxmFragmentProgram *clear_fprog;
-    const SceGxmProgramParameter *clear_u_col, *clear_u_z;
-
-    SceGxmProgram *blit_vp_raw, *blit_fp_raw;
-    SceGxmShaderPatcherId blit_vid, blit_fid;
-    SceGxmVertexProgram *blit_vprog;
-    SceGxmFragmentProgram *blit_fprog;
-    const SceGxmProgramParameter *blit_u_uv;
-    GpuMem quad_ndc_vbo;
-
-    /* Dynamic & static vertex/index GPU memory */
-    GpuMem dyn_vbo, dyn_rect, static_vbo, idx_linear, idx_quad;
-    unsigned ring_frame[DYN_RING_SLOTS];
-    OverflowVertices *overflow[DYN_RING_SLOTS];
-    GpuMem shared_pool[DYN_RING_SLOTS];
-    unsigned shared_cursor[DYN_RING_SLOTS];
-    unsigned prof_batch_saved;
-    unsigned prof_shader_reused, prof_shader_uniform_reused, prof_shader_lookups;
-    unsigned ring_slot, dyn_vert_pos;
-    atomic_size_t static_vbo_pos;
-    unsigned static_vbo_generation;
-    atomic_int static_vbo_full;
-    StaticBounds static_bounds[STATIC_BOUNDS_CAP];
-    SmbitaViewPlanes view_planes;
-    float bounds_mv[16], bounds_proj[16];
-    int has_bounds_matrix;
-    unsigned prof_bounds_tested, prof_bounds_culled, prof_bounds_vertices;
-
-    /* Texture heap */
-    GpuMem tex_heap;
-    TexBlock *tex_blocks;
-    GxmTexture *textures;
-    GxmTexture *bound[8];
-    void *defer_free[DEFER_RING][DEFER_FREE_CAP];
-    unsigned defer_free_n[DEFER_RING];
-
-    /* Shader caches */
-    VertEntry vcache[VERT_CACHE_CAP];
-    FragEntry fcache[FRAG_CACHE_CAP];
-    FragEntry *recent_fragment[64][2];
-    unsigned vcache_count, fcache_count;
-
-    /* Fast last-shader & GXM pipeline state cache */
-    int has_last_sh;
-    unsigned last_tc_serial;
-    unsigned last_shader_serial;
-    const GxTevConsts *last_shader_constants;
-    int last_mode[4], last_tg[4], last_tg2[3], last_acmp[3];
-    uint8_t last_fog_type, last_dclamp, last_rects, last_liquid;
-    int last_alpha_elided;
-    int last_alpha_strategy;
-    uint32_t last_blend_key;
-    VertEntry *last_ve;
-    FragEntry *last_fe;
-    SceGxmFragmentProgram *last_fp;
-    SceGxmVertexProgram *bound_vp;
-    SceGxmFragmentProgram *bound_fp;
-    GxmTexture *bound_gxm_tex[8];
-
-    /* Current GX render state */
-    int vp_x, vp_y, vp_w, vp_h;
-    int sc_on, sc_x, sc_y, sc_w, sc_h;
-    int cull_mode;
-    int depth_cmp, depth_func, depth_upd;
-    int blend_type, blend_src, blend_dst, blend_op;
-    SceGxmBlendInfo blend_info;
-    uint32_t blend_key;
-    uint64_t copy_ticket;
-    size_t copy_sizes[8];
-
-    /* Pending dynamic draw-call batch */
-    int pend_active;
-    int pend_prim, pend_no_cull;
-    unsigned pend_start, pend_nverts;
-    VertEntry *pend_ve;
-    FragEntry *pend_fe;
-    SceGxmFragmentProgram *pend_fp;
-    unsigned pend_tc_serial, pend_tc_copied_serial;
-    UniformTags pend_tags;
-    int pend_has_rects;
-    GxDrawConsts pend_dc;
-    GxTevConsts pend_tc;
-    GxmTexture *pend_tex[8];
-
-    /* Profiler */
-    uint64_t prof_last_us, prof_swap_us, prof_draw_us, prof_flush_us, prof_copy_us;
-    unsigned prof_frames, prof_draws, prof_vcomp, prof_fcomp, prof_reads, prof_max_fverts, cur_fverts;
-    unsigned prof_primitive_trimmed, prof_primitive_skipped;
-    unsigned prof_static_hits, prof_dyn_hits;
-    unsigned prof_stream_draws,prof_stream_vertices;
-    unsigned prof_static_vertices, prof_dynamic_vertices;
-    unsigned prof_static_submits, prof_dynamic_submits, prof_static_submit_vertices, prof_dynamic_submit_vertices;
-} gxm;
-
-/* Withdrawn after physical profiling: the direct per-vertex route increased
- * actor wall time despite reducing the later copy timer. */
-enum { SMBITA_DIRECT_STREAM_ENABLED = 0 };
-/* Keep the renderer on the ordinary GX path while the retained packets
- * still have a physical-hardware visual regression. */
+GxmState gxm;
 const int g_smbita_zero_gx_enabled = 0;
-
-enum { BG_PREFIX, BG_LOW, BG_FINAL };
-enum { SCENE_720, SCENE_640, SCENE_544, SCENE_TIERS };
-static const unsigned scene_sizes[SCENE_TIERS][2] = {{720,408}, {640,368}, {544,312}};
-typedef struct {
-    GpuMem prefix_color, prefix_depth, low_color, low_depth;
-    SceGxmColorSurface prefix_surface, low_surface;
-    SceGxmDepthStencilSurface prefix_ds, low_ds;
-    SceGxmTexture prefix_tex, prefix_z, low_tex, low_z;
-} BackgroundSlot;
-static struct {
-    int requested, enabled, phase, used, active, checking, whole_scene;
-    unsigned automatic, requested_tier, active_tier;
-    unsigned width, height, stride;
-    BackgroundSlot slot[DYN_RING_SLOTS];
-    BackgroundSlot alternate[SCENE_TIERS - 1][DYN_RING_SLOTS];
-    SceGxmRenderTarget *target[SCENE_TIERS];
-    SceGxmProgram *import_raw, *resolve_raw;
-    SceGxmShaderPatcherId import_id, resolve_id;
-    SceGxmFragmentProgram *import_program, *resolve_program;
-    const SceGxmProgramParameter *resolve_mode;
-    unsigned passes, low_draws, fallbacks, copies;
-    uint64_t cpu_us;
-} background;
-
-static int minimap_cache_viewport(void);
-static unsigned minimap_cache_target_size(void);
-static int background_begin_scene(void);
-static void background_select_resolution(unsigned tier);
-static int background_init_without_showing_test(FILE *log);
-static void background_shutdown(void);
-static void background_finish(int with_background);
+const unsigned scene_sizes[SCENE_TIERS][2] = {{720, 408}, {640, 368}, {544, 312}};
+BackgroundState background;
 
 extern unsigned audio_underrun_count(void);
 extern unsigned audio_dropped_ticks_count(void);
@@ -501,18 +129,11 @@ extern const GxDrawConsts *const g_smbita_core_draw_constants __attribute__((wea
 extern unsigned g_smbita_projection_serial __attribute__((weak));
 extern unsigned g_smbita_lighting_serial __attribute__((weak));
 extern unsigned g_smbita_fog_serial __attribute__((weak));
-static void flush_batch(void);
-static void zgx_init_minimap_shader(void);
-void smbita_gxm_zgx_invalidate(void);
 
-static struct {
-    int stage;
-    char main[40], sub[64];
-    uint64_t last_present;
-} hitch_scene;
-static int story_select_scene;
+HitchScene hitch_scene;
+int story_select_scene;
 
-void smbita_gxm_workload_probe_update(int stage_id, int theme, const char *main_mode, const char *sub_mode) {
+void rt_raw_workload_probe_update(int stage_id, int theme, const char *main_mode, const char *sub_mode) {
     hitch_scene.stage = stage_id;
     snprintf(hitch_scene.main, sizeof hitch_scene.main, "%s", main_mode && *main_mode ? main_mode : "boot");
     snprintf(hitch_scene.sub, sizeof hitch_scene.sub, "%s", sub_mode && *sub_mode ? sub_mode : "boot");
@@ -545,40 +166,6 @@ void smbita_gxm_workload_probe_update(int stage_id, int theme, const char *main_
         diagnostic.trace_current = 1;
         diagnostic.stage_trace = 0;
     }
-    if (!stage_probe.enabled) return;
-    int was_active = stage_probe.active;
-    const char *expected = stage_probe.menu ? "SMD_SEL_NGC_MAIN" : "SMD_GAME_PLAY_MAIN";
-    stage_probe.stage_id = stage_id;
-    stage_probe.in_stage1 = stage_id==1 && sub_mode && strcmp(sub_mode,"SMD_GAME_PLAY_MAIN")==0;
-    if (stage_probe.live) {
-        stage_probe.active = sub_mode &&
-            (strcmp(sub_mode, "SMD_SEL_NGC_MAIN") == 0 ||
-             (stage_id == 1 && strcmp(sub_mode, "SMD_GAME_PLAY_MAIN") == 0));
-    } else {
-        stage_probe.active = (stage_probe.menu || stage_id == 1) && sub_mode && strcmp(sub_mode, expected) == 0;
-    }
-    if (stage_probe.active) return;
-    if (was_active) gxm.has_last_sh = 0;
-    if (stage_probe.passes[stage_probe.pass].windows == 0) {
-        stage_probe.whole_window = 0;
-        return;
-    }
-    stage_probe.pass = stage_probe.windows = 0;
-    stage_probe.whole_window = 0;
-}
-
-static void stage_probe_next_window(void) {
-    if (stage_probe.whole_window && stage_probe.passes[stage_probe.pass].windows &&
-        ++stage_probe.windows == stage_probe.passes[stage_probe.pass].windows) {
-        unsigned previous = stage_probe.passes[stage_probe.pass++].render;
-        if (previous != stage_probe.passes[stage_probe.pass].render) gxm.has_last_sh = 0;
-        stage_probe.windows = 0;
-    }
-    stage_probe.whole_window = stage_probe.active;
-    stage_probe.draws = 0;
-    stage_probe.alpha_elided = stage_probe.alpha_kept = 0;
-    stage_probe.blend_elided = 0;
-    stage_probe.alpha_zero = stage_probe.alpha_white = stage_probe.alpha_fast = 0;
 }
 
 static void diagnostic_begin(FILE *boot_log) {
@@ -631,7 +218,7 @@ uint64_t smbita_gx_texture_bytes(void) { return gxm.tex_bytes; }
 unsigned smbita_gx_draw_count(void) { return gxm.draws; }
 
 /* Zero-copy static VBO allocator for avdisp_shim's display-list cache. */
-void *smbita_gxm_alloc_static_vbo(size_t bytes) {
+void *rt_raw_alloc_static_vbo(size_t bytes) {
     if (!gxm.ready || !gxm.static_vbo.ptr || bytes > STATIC_VBO_BYTES) return NULL;
     size_t aligned = (bytes + 15u) & ~15u;
     size_t offset = atomic_load_explicit(&gxm.static_vbo_pos, memory_order_relaxed);
@@ -644,11 +231,11 @@ void *smbita_gxm_alloc_static_vbo(size_t bytes) {
                                                     memory_order_relaxed, memory_order_relaxed));
     return (uint8_t *)gxm.static_vbo.ptr + offset;
 }
-unsigned smbita_gxm_static_vbo_generation(void) {
+unsigned rt_raw_static_vbo_generation(void) {
     return gxm.static_vbo_generation;
 }
 
-static StaticBounds static_bounds_make(const void *vertices, const float *source, unsigned count) {
+StaticBounds static_bounds_make(const void *vertices, const float *source, unsigned count) {
     StaticBounds bounds = {.vertices = vertices, .count = count, .all_vertex_alpha_one = source && count};
     smbita_bounds_make(&bounds.bounds, source, count, 16u);
     for (unsigned v = 0; bounds.all_vertex_alpha_one && v < count; ++v) {
@@ -659,7 +246,7 @@ static StaticBounds static_bounds_make(const void *vertices, const float *source
     return bounds;
 }
 
-static void static_bounds_store(const StaticBounds *new_bounds) {
+void static_bounds_store(const StaticBounds *new_bounds) {
     unsigned base = (unsigned)(((uintptr_t)new_bounds->vertices >> 6) ^ new_bounds->count) & (STATIC_BOUNDS_CAP - 4u);
     for (unsigned i = base; i < base + 4u; ++i) {
         StaticBounds *b = &gxm.static_bounds[i];
@@ -670,7 +257,7 @@ static void static_bounds_store(const StaticBounds *new_bounds) {
     /* Hash-table collisions only lose an optimization, never geometry. */
 }
 
-void smbita_gxm_static_bounds(const void *vertices, const float *source, unsigned count) {
+void rt_raw_static_bounds(const void *vertices, const float *source, unsigned count) {
     const StaticBounds bounds = static_bounds_make(vertices, source, count);
     static_bounds_store(&bounds);
 }
@@ -690,7 +277,7 @@ static struct {
     unsigned count, generation;
 } early_bounds;
 
-static int static_geometry_visible(const void *vertices, unsigned count,
+int static_geometry_visible(const void *vertices, unsigned count,
                                     const float mv[16], const float proj[16], int *known) {
     *known = 0;
     unsigned base = (unsigned)(((uintptr_t)vertices >> 6) ^ count) & (STATIC_BOUNDS_CAP - 4u);
@@ -714,7 +301,7 @@ static int static_geometry_visible(const void *vertices, unsigned count,
     return 1;
 }
 
-int smbita_gxm_early_visible(const void *vertices, unsigned count,
+int rt_raw_early_visible(const void *vertices, unsigned count,
                             const float mv[16], const float proj[16]) {
     early_bounds.vertices = NULL;
     if (!gxm.ready) return 1;
@@ -774,7 +361,7 @@ static void gxm_record_error(const char *where, int rc, const GxmTexture *textur
     atomic_flag_clear_explicit(&gpu_error_lock, memory_order_release);
 }
 
-static void gxm_fail(const char *where, int code) {
+void gxm_fail(const char *where, int code) {
     if (gxm.ready) {
         gxm_record_error(where, code, NULL, 0);
         return;
@@ -785,7 +372,7 @@ static void gxm_fail(const char *where, int code) {
     fflush(f);
 }
 
-static void gxm_dump_runtime_errors(FILE *log) {
+void gxm_dump_runtime_errors(FILE *log) {
     if (!log) return;
     for (unsigned i = 0; i < sizeof gpu_errors / sizeof *gpu_errors && gpu_errors[i].where; ++i) {
         const GxmRuntimeError *e = gpu_errors + i;
@@ -801,7 +388,7 @@ static void gxm_dump_runtime_errors(FILE *log) {
     atomic_store_explicit(&gpu_error_overflow, 0, memory_order_relaxed);
 }
 
-static int gpu_alloc(GpuMem *m, SceKernelMemBlockType type, size_t size, int map_kind) {
+int gpu_alloc(GpuMem *m, SceKernelMemBlockType type, size_t size, int map_kind) {
     memset(m, 0, sizeof *m);
     size_t align = (type == SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW) ? (256u * 1024u) :
                    (type == SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_NC_RW) ? (1024u * 1024u) : 4096u;
@@ -827,7 +414,7 @@ static int gpu_alloc(GpuMem *m, SceKernelMemBlockType type, size_t size, int map
     return 1;
 }
 
-static void gpu_free(GpuMem *m) {
+void gpu_free(GpuMem *m) {
     if (!m->ptr) return;
     if (m->kind == 1) sceGxmUnmapVertexUsseMemory(m->ptr);
     else if (m->kind == 2) sceGxmUnmapFragmentUsseMemory(m->ptr);
@@ -980,7 +567,7 @@ int smbita_gxm_present_boot_card(const uint32_t *pixels, unsigned width, unsigne
     return 1;
 }
 
-static void apply_viewport_scissor(void) {
+void apply_viewport_scissor(void) {
     if (!gxm.in_scene || minimap_cache_viewport()) return;
     int low = background.enabled && background.phase == BG_LOW;
     unsigned target_w = low ? background.width : FB_W;
@@ -1013,7 +600,7 @@ static void apply_viewport_scissor(void) {
     }
 }
 
-static void apply_depth_cull(void) {
+void apply_depth_cull(void) {
     if (!gxm.in_scene) return;
     static const SceGxmDepthFunc dfuncs[8] = {
         SCE_GXM_DEPTH_FUNC_NEVER, SCE_GXM_DEPTH_FUNC_LESS, SCE_GXM_DEPTH_FUNC_EQUAL,
@@ -1032,7 +619,7 @@ static void apply_depth_cull(void) {
     sceGxmSetCullMode(gxm.ctx, cm);
 }
 
-static void ensure_scene(int load_prev) {
+void ensure_scene(int load_prev) {
     if (gxm.in_scene) return;
     if (!gxm.frame_open) {
         background_select_resolution(background.requested_tier);
@@ -1132,16 +719,14 @@ static void init_builtin_shaders(void) {
     zgx_init_minimap_shader();
 }
 
-static uint32_t param_floats(const SceGxmProgramParameter *p, uint32_t max_floats) {
+uint32_t param_floats(const SceGxmProgramParameter *p, uint32_t max_floats) {
     if (!p) return 0;
     uint32_t n = sceGxmProgramParameterGetComponentCount(p) * sceGxmProgramParameterGetArraySize(p);
     return (n > max_floats) ? max_floats : n;
 }
 
-#include "gx_uniform_plan.inc"
-#include "gx_shared_uniforms.inc"
 
-void smbita_gxm_prof_snapshot(SmbitaRegionSnapshot *out) {
+void rt_raw_prof_snapshot(SmbitaRegionSnapshot *out) {
     *out=(SmbitaRegionSnapshot){
         .timers={g_smbita_prof_gxc_us,gxm.prof_draw_us,gxm.prof_flush_us,g_smbita_prof_tev_us,g_smbita_prof_dl_us},
         .counts={gxm.prof_static_hits,gxm.prof_dyn_hits,gxm.prof_static_vertices,gxm.prof_dynamic_vertices,
@@ -1150,7 +735,7 @@ void smbita_gxm_prof_snapshot(SmbitaRegionSnapshot *out) {
     };
 }
 
-static VertEntry *get_vert_prog(const GxVertKey *key) {
+VertEntry *get_vert_prog(const GxVertKey *key) {
     if((key->depth_clamp & SMBITA_VERTEX_SHARED) && !shared_vertex_enabled) {
         GxVertKey fallback=*key;fallback.depth_clamp&=~SMBITA_VERTEX_SHARED;
         return get_vert_prog(&fallback);
@@ -1379,14 +964,14 @@ static SceGxmFragmentProgram *get_blended_frag_state(FragEntry *fe, const VertEn
     return fp;
 }
 
-static SceGxmFragmentProgram *get_blended_frag(FragEntry *fe, const VertEntry *ve, uint32_t bk) {
+SceGxmFragmentProgram *get_blended_frag(FragEntry *fe, const VertEntry *ve, uint32_t bk) {
     return get_blended_frag_state(fe, ve, bk, &gxm.blend_info);
 }
 
 /* ---- GxGpu interface ---- */
-static void gxm_shutdown(void);
+void gxm_shutdown(void);
 
-__attribute__((no_profile_instrument_function)) static bool gxm_init(int width, int height, bool vsync, int msaa) {
+__attribute__((no_profile_instrument_function)) bool gxm_init(int width, int height, bool vsync, int msaa) {
     if (width != (int)FB_W || height != (int)FB_H || msaa) { gxm_fail("resolution/msaa", -1); return false; }
     native_packets_enabled = 0;
     dev_stage_barrier = 0;
@@ -1425,7 +1010,6 @@ __attribute__((no_profile_instrument_function)) static bool gxm_init(int width, 
     FILE *native_scene = fopen(SMBITA_DATA_DIR "/native_scene.txt","r");
     smbita_fidelity_scene_enabled = native_scene && fgetc(native_scene)=='1';
     if (native_scene) fclose(native_scene);
-    FILE *gear_flag = fopen(SMBITA_DATA_DIR "/gear_packets.txt", "r");
     FILE *material_flag = fopen(SMBITA_DATA_DIR "/prepared_gma_stage.txt", "r");
     smbita_prepared_gma_stage = 0;
     if (material_flag) {
@@ -1434,14 +1018,6 @@ __attribute__((no_profile_instrument_function)) static bool gxm_init(int width, 
             smbita_prepared_gma_stage = stage;
         fclose(material_flag);
     }
-    if (gear_flag) {
-        int mode = fgetc(gear_flag);
-        smbita_gear_packet_mode = mode >= '1' && mode <= '3' ? mode-'0' : 0;
-        fclose(gear_flag);
-    }
-    FILE *rigid_flag = fopen(SMBITA_DATA_DIR "/rigid_audit.txt", "r");
-    rigid_audit_requested = rigid_flag != NULL;
-    if (rigid_flag) fclose(rigid_flag);
     whale_capture_skip = smbita_core0_feature(8u) ? 3u : 0u;
     smbita_world_benchmark_stage = 0;
     smbita_backdrop_benchmark_stage = 0;
@@ -1537,29 +1113,6 @@ __attribute__((no_profile_instrument_function)) static bool gxm_init(int width, 
         if (fscanf(whale_flag, "%u", &mask) == 1 && mask <= 3)
             whale_capture_skip = mask;
         fclose(whale_flag);
-    }
-    memset(&stage_probe, 0, sizeof stage_probe);
-    FILE *probe_flag = fopen(SMBITA_DATA_DIR "/gpu_stage1.txt", "r");
-    if (probe_flag) {
-        char mode[20] = {0};
-        if (fscanf(probe_flag, "%19s", mode) == 1) {
-            stage_probe.menu = strcmp(mode, "safe-alpha-menu") == 0;
-            stage_probe.live = strcmp(mode, "safe-alpha-live") == 0;
-        }
-        if (stage_probe.live)
-            stage_probe.passes = alpha_live_passes;
-        else if (stage_probe.menu || strcmp(mode, "safe-alpha") == 0)
-            stage_probe.passes = alpha_passes;
-        else
-            stage_probe.passes = stage_passes;
-        stage_probe.enabled = 1;
-        fclose(probe_flag);
-        if (stage_probe.live) {
-            fputs("GXM continuous Stage 1/menu alpha telemetry enabled\n", log);
-        } else {
-            fprintf(log, "GXM %s workload comparison enabled (%s)\n", stage_probe.menu ? "menu" : "Stage 1",
-                    stage_probe.passes == alpha_passes ? "safe-alpha" : "diagnostic");
-        }
     }
     fputs("GXM exact safe alpha/blend policy: all Main Game 3D phases and selection; cutouts retained\n",log);
     fprintf(log, "SMBITA native sceGxm + vitaShaRK init (%ux%u, stride=%u)\n", FB_W, FB_H, FB_STRIDE); fflush(log);
@@ -1743,7 +1296,7 @@ __attribute__((no_profile_instrument_function)) static bool gxm_init(int width, 
     /* Compile known position/lighting variants before menu/gameplay audio.
      * Unseen fragment/material variants still use the ordinary cache path. */
     {
-#include "gx_vertex_prewarm.inc"
+#include "gxm_prewarm.h"
         uint64_t started=sceKernelGetSystemTimeWide();unsigned warmed=0;
         for(unsigned i=0;i<sizeof startup_vertex_keys/sizeof startup_vertex_keys[0];++i) {
             GxVertKey key;memcpy(&key,startup_vertex_keys[i],sizeof key);
@@ -1769,7 +1322,7 @@ __attribute__((no_profile_instrument_function)) static bool gxm_init(int width, 
             if(!particle_enabled)fputs("GXM confetti batch shaders unavailable; original drawing retained\n",log);
         }
         {
-#include "gx_fragment_prewarm.inc"
+#include "gx_fragment_prewarm.h"
             started=sceKernelGetSystemTimeWide();warmed=0;
             for(unsigned i=0;i<startup_fragment_count;++i) {
                 GxFragKey key;memcpy(&key,startup_fragment_keys[i],sizeof key);
@@ -1784,7 +1337,7 @@ __attribute__((no_profile_instrument_function)) static bool gxm_init(int width, 
     return true;
 }
 
-static SceGxmTextureAddrMode gxm_wrap(int mode) {
+SceGxmTextureAddrMode gxm_wrap(int mode) {
     return mode == GX_REPEAT ? SCE_GXM_TEXTURE_ADDR_REPEAT :
            mode == GX_MIRROR ? SCE_GXM_TEXTURE_ADDR_MIRROR : SCE_GXM_TEXTURE_ADDR_CLAMP;
 }
@@ -1931,7 +1484,7 @@ static void *gxm_tex_create_impl(const uint32_t *rgba, int w, int h, int ws, int
     return t;
 }
 
-static void *gxm_tex_create_prepared(const SmbitaPreparedTexture *p, const void *pixels, int ws, int wt) {
+void *gxm_tex_create_prepared(const SmbitaPreparedTexture *p, const void *pixels, int ws, int wt) {
     uint64_t started=smbita_load_prof_start();size_t off=0;
     void *data=tex_heap_alloc(p->data_bytes,&off);if(!data)return NULL;
     memcpy(data,pixels,p->data_bytes);
@@ -1955,21 +1508,20 @@ static void *gxm_tex_create_prepared(const SmbitaPreparedTexture *p, const void 
     smbita_load_prof_end(LOAD_TEXTURE,started);return t;
 }
 
-void *smbita_gxm_prepared_texture(const void *raw,unsigned w,unsigned h,unsigned fmt,int ws,int wt,int mipmap) {
+void *rt_raw_prepared_texture(const void *raw,unsigned w,unsigned h,unsigned fmt,int ws,int wt,int mipmap) {
     if(!gxm.ready || diagnostic.mode==DIAG_LINEAR32 || diagnostic.mode==DIAG_SWIZZLED32) return NULL;
     const SmbitaPreparedTexture *p=smbita_texture_cache_find(raw,w,h,fmt,mipmap);
     return p ? gxm_tex_create_prepared(p, smbita_texture_cache_data(p), ws, wt) : NULL;
 }
 
-static void *gxm_tex_create(const uint32_t *rgba, int w, int h, int ws, int wt, int mipmap) {
+void *gxm_tex_create(const uint32_t *rgba, int w, int h, int ws, int wt, int mipmap) {
     uint64_t started = smbita_load_prof_start();
     void *handle = gxm_tex_create_impl(rgba, w, h, ws, wt, mipmap);
     smbita_load_prof_end(LOAD_TEXTURE, started);
     return handle;
 }
 
-static void gxm_tex_destroy(void *handle) {
-    if (gear_scope) gear_drain();
+void gxm_tex_destroy(void *handle) {
     GxmTexture *t = (GxmTexture *)handle;
     if (!t) return;
     flush_batch();
@@ -1981,7 +1533,7 @@ static void gxm_tex_destroy(void *handle) {
     }
     for (unsigned i = 0; i < 8; ++i) if (gxm.bound[i] == t) gxm.bound[i] = NULL;
     invalidate_bound_tex(t);
-    smbita_gxm_zgx_invalidate();
+    rt_raw_zgx_invalidate();
     *p = t->next;
     gxm.tex_bytes -= t->bytes;
     if (t->rt) { sceGxmFinish(gxm.ctx); sceGxmDestroyRenderTarget(t->rt); }
@@ -1989,8 +1541,7 @@ static void gxm_tex_destroy(void *handle) {
     free(t);
 }
 
-static void gxm_tex_image(void **handle, const uint32_t *rgba, int w, int h) {
-    if (gear_scope) gear_drain();
+void gxm_tex_image(void **handle, const uint32_t *rgba, int w, int h) {
     GxmTexture *t = (GxmTexture *)*handle;
     if (!t) { *handle = gxm_tex_create(rgba, w, h, GX_CLAMP, GX_CLAMP, 0); return; }
     if (!t->data) return;
@@ -2016,18 +1567,17 @@ static void gxm_tex_image(void **handle, const uint32_t *rgba, int w, int h) {
     sceGxmTextureSetVAddrMode(&t->gxm_tex, SCE_GXM_TEXTURE_ADDR_CLAMP);
     sceGxmTextureSetMagFilter(&t->gxm_tex, SCE_GXM_TEXTURE_FILTER_LINEAR);
     invalidate_bound_tex(t);
-    smbita_gxm_zgx_invalidate();
+    rt_raw_zgx_invalidate();
     smbita_load_prof_end(LOAD_TEXTURE, started);
 }
 
-static void gxm_tex_wrap(void *handle, int ws, int wt) {
+void gxm_tex_wrap(void *handle, int ws, int wt) {
     GxmTexture *t = (GxmTexture *)handle;
     if (!t) return;
     SceGxmTextureAddrMode u = t->is_swizzled || t->mips > 1 ? gxm_wrap(ws) : SCE_GXM_TEXTURE_ADDR_CLAMP;
     SceGxmTextureAddrMode v = t->is_swizzled || t->mips > 1 ? gxm_wrap(wt) : SCE_GXM_TEXTURE_ADDR_CLAMP;
     if (t->wrap_known && u == t->wrap_u && v == t->wrap_v) return;
     flush_batch();
-    if (gear_scope) gear_drain();
     int u_result = sceGxmTextureSetUAddrMode(&t->gxm_tex, u);
     int v_result = sceGxmTextureSetVAddrMode(&t->gxm_tex, v);
     t->wrap_u = u;
@@ -2036,14 +1586,14 @@ static void gxm_tex_wrap(void *handle, int ws, int wt) {
     invalidate_bound_tex(t);
 }
 
-static unsigned gxm_filter_state(const GxmTexture *t, int mip, int min, int mag) {
+unsigned gxm_filter_state(const GxmTexture *t, int mip, int min, int mag) {
     /* Linear-strided descriptors share one min/mag filter field. */
     if (!t->is_swizzled && t->mips <= 1) return 1u + 2u * !!mag;
     int use_mips = t->mips > 1 && mip && min >= 2;
     return 1u + (min & 1) + 2u * !!mag + 4u * use_mips + 8u * (use_mips && min >= 4);
 }
 
-static void gxm_tex_lod(void *handle, int mip, int min, int mag, float lo, float hi, float bias, int aniso) {
+void gxm_tex_lod(void *handle, int mip, int min, int mag, float lo, float hi, float bias, int aniso) {
     (void)lo; (void)hi; (void)bias; (void)aniso;
     GxmTexture *t = (GxmTexture *)handle;
     if (!t) return;
@@ -2053,7 +1603,6 @@ static void gxm_tex_lod(void *handle, int mip, int min, int mag, float lo, float
     const unsigned bit = 1u << (state - 1u);
     if (state == t->filter_state || (t->failed_filters & bit)) return;
     flush_batch();
-    if (gear_scope) gear_drain();
     SceGxmTexture desc = t->gxm_tex;
     const char *call = "sceGxmTextureSetMagFilter";
     int rc = sceGxmTextureSetMagFilter(&desc, mag ? SCE_GXM_TEXTURE_FILTER_LINEAR : SCE_GXM_TEXTURE_FILTER_POINT);
@@ -2079,7 +1628,7 @@ static void gxm_tex_lod(void *handle, int mip, int min, int mag, float lo, float
     invalidate_bound_tex(t);
 }
 
-static void gxm_bind_tex(int stage, void *handle) {
+void gxm_bind_tex(int stage, void *handle) {
     if (stage < 0 || stage > 7) return;
     if (gxm.bound[stage] != (GxmTexture *)handle) {
         flush_vertex_batch();
@@ -2087,18 +1636,16 @@ static void gxm_bind_tex(int stage, void *handle) {
     }
 }
 
-static void gxm_viewport(int x, int y, int w, int h) {
+void gxm_viewport(int x, int y, int w, int h) {
     if (gxm.vp_x == x && gxm.vp_y == y && gxm.vp_w == w && gxm.vp_h == h) return;
     flush_batch();
-    if (gear_scope) gear_drain();
     gxm.vp_x = x; gxm.vp_y = y; gxm.vp_w = w; gxm.vp_h = h;
     apply_viewport_scissor();
 }
 
-static void gxm_scissor(int x, int y, int w, int h) {
+void gxm_scissor(int x, int y, int w, int h) {
     if (gxm.sc_on && gxm.sc_x == x && gxm.sc_y == y && gxm.sc_w == w && gxm.sc_h == h) return;
     flush_batch();
-    if (gear_scope) gear_drain();
     gxm.sc_on = 1; gxm.sc_x = x; gxm.sc_y = y; gxm.sc_w = w; gxm.sc_h = h;
     apply_viewport_scissor();
 }
@@ -2123,7 +1670,7 @@ static SceGxmBlendFactor map_dst_bf(int d) {
     return (d >= 0 && d <= 7) ? t[d] : SCE_GXM_BLEND_FACTOR_ZERO;
 }
 
-static void gxm_blend(int type, int src, int dst, int op) {
+void gxm_blend(int type, int src, int dst, int op) {
     if (gxm.blend_type == type && gxm.blend_src == src && gxm.blend_dst == dst && gxm.blend_op == op) return;
     flush_batch();
     gxm.blend_type = type; gxm.blend_src = src; gxm.blend_dst = dst; gxm.blend_op = op;
@@ -2143,23 +1690,21 @@ static void gxm_blend(int type, int src, int dst, int op) {
     gxm.blend_key = 1u | ((uint32_t)(fn & 7) << 1) | ((uint32_t)(src & 7) << 4) | ((uint32_t)(dst & 7) << 8);
 }
 
-static void gxm_depth(int compare, int func, int update) {
+void gxm_depth(int compare, int func, int update) {
     if (gxm.depth_cmp == compare && gxm.depth_func == func && gxm.depth_upd == update) return;
     flush_batch();
-    if (gear_scope) gear_drain();
     gxm.depth_cmp = compare; gxm.depth_func = func; gxm.depth_upd = update;
     apply_depth_cull();
 }
 
-static void gxm_cull(int mode) {
+void gxm_cull(int mode) {
     if (gxm.cull_mode == mode) return;
     flush_batch();
     gxm.cull_mode = mode;
     apply_depth_cull();
 }
 
-static void gxm_clear(const int *rect, uint32_t rgba, float z, int force) {
-    if (gear_scope) gear_drain();
+void gxm_clear(const int *rect, uint32_t rgba, float z, int force) {
     if (background.active) {
         ++background.fallbacks;
         background_finish(1);
@@ -2212,13 +1757,10 @@ static void gxm_clear(const int *rect, uint32_t rgba, float z, int force) {
     apply_depth_cull();
 }
 
-#include "gx_background_gxm.inc"
-#include "gx_minimap_gxm.inc"
-#include "gx_rigid_audit.inc"
 
 /* GX can emit partial primitives. Submit only complete primitives and keep
  * both index streams within the U16 vertex range allocated at init. */
-static unsigned gxm_draw_index_count(int prim, unsigned nverts,
+unsigned gxm_draw_index_count(int prim, unsigned nverts,
                                      SceGxmPrimitiveType *type, unsigned *used) {
     if (nverts > GXM_INDEX_VERTICES) nverts = GXM_INDEX_VERTICES;
     *used = nverts;
@@ -2268,8 +1810,8 @@ static float unlit_vertex_alpha_floor(const GxTevConsts *t, const float *v, unsi
     return floor;
 }
 
-static int whale_probe_active(void) {
-    return smbita_core0_audit && (stage_probe.stage_id == 27 || story_select_scene) &&
+int whale_probe_active(void) {
+    return smbita_core0_audit && (hitch_scene.stage == 27 || story_select_scene) &&
         gxm.prof_frames % 120u == 107u && !minimap_cache_target_size();
 }
 
@@ -2311,7 +1853,7 @@ static unsigned whale_draw_footprint(const GxDrawConsts *c, const float *v, unsi
     return (unsigned)(x * y * 250.0f);
 }
 
-static void whale_probe_draw(const VertEntry *ve, const FragEntry *fe, const GxDrawConsts *c,
+void whale_probe_draw(const VertEntry *ve, const FragEntry *fe, const GxDrawConsts *c,
                              const GxTevConsts *t, GxmTexture *const tex[8],
                              const void *stream, unsigned vertices) {
     unsigned i = 0;
@@ -2386,7 +1928,7 @@ static void whale_probe_flush(unsigned frame) {
     whale_probe_count = whale_probe_untracked = 0;
 }
 
-static void submit_draw_with_blob(VertEntry *ve, FragEntry *fe, SceGxmFragmentProgram *fp,
+void submit_draw_with_blob(VertEntry *ve, FragEntry *fe, SceGxmFragmentProgram *fp,
                         const GxDrawConsts *c, const GxTevConsts *t,
                         GxmTexture *const tex[8], int prim, int no_cull,
                         const void *vstream, const void *rstream, unsigned nverts, UniformTags tags,
@@ -2508,8 +2050,6 @@ static void submit_draw_with_blob(VertEntry *ve, FragEntry *fe, SceGxmFragmentPr
         gxm_fail("sceGxmDraw", rc);
         return;
     }
-    if (rigid_audit_active)
-        rigid_audit_draw(ve, fe, fp, c, t, tex, prim, no_cull, vstream, used);
     if ((is_3d || story_select_scene) && whale_probe_active())
         whale_probe_draw(ve, fe, c, t, tex, vstream, used);
 
@@ -2523,7 +2063,6 @@ static void submit_draw_with_blob(VertEntry *ve, FragEntry *fe, SceGxmFragmentPr
     ++gxm.draws; ++gxm.prof_draws;
 }
 
-#include "gx_platform_batch.inc"
 
 static void submit_draw(VertEntry *ve, FragEntry *fe, SceGxmFragmentProgram *fp,
                         const GxDrawConsts *c, const GxTevConsts *t,
@@ -2533,7 +2072,7 @@ static void submit_draw(VertEntry *ve, FragEntry *fe, SceGxmFragmentProgram *fp,
     submit_draw_with_blob(ve,fe,fp,c,t,tex,prim,no_cull,vstream,rstream,nverts,tags,NULL,0,NULL,0);
 }
 
-static void flush_vertex_batch(void) {
+void flush_vertex_batch(void) {
     if (!gxm.pend_active) return;
     gxm.pend_active = 0;
     const void *v = (uint8_t *)gxm.dyn_vbo.ptr +
@@ -2544,7 +2083,7 @@ static void flush_vertex_batch(void) {
         gxm.pend_tex, gxm.pend_prim, gxm.pend_no_cull, v, r, gxm.pend_nverts,gxm.pend_tags);
 }
 
-static void flush_batch(void) {
+void flush_batch(void) {
     flush_vertex_batch();
     platform_flush();
 }
@@ -2595,8 +2134,6 @@ static void queue_draw(VertEntry *ve, FragEntry *fe, SceGxmFragmentProgram *fp,
     memcpy(gxm.pend_tex, gxm.bound, sizeof gxm.pend_tex);
 }
 
-#include "gx_alpha_audit.inc"
-
 /* The core's full TEV serial covers the alpha registers, combiners, channel
  * selection and constants. Other producers can supply temporary TEV blocks.
  * Texture identity is irrelevant here: only these alpha bounds enter the proof. */
@@ -2638,13 +2175,11 @@ static unsigned draw_alpha_properties(const GxDrawCall *d, unsigned bound, unsig
     alpha_memo.valid = 1;
     return result;
 }
-#include "gx_native_draw_packets.inc"
-#include "gx_zero_gx.inc"
 
 /* Keep the original vertex stride so pending batches can still merge. Only
  * transfer cache lines containing shader inputs into the uncached GPU ring.
  * Stream 1 (UI atlas rectangles) is independently owned and copied. */
-static void copy_dynamic_vertices(void *dest, const void *source, unsigned count, unsigned bytes) {
+void copy_dynamic_vertices(void *dest, const void *source, unsigned count, unsigned bytes) {
     uint8_t *out = dest;
     const uint8_t *in = source;
     if (bytes == 0 || bytes > 48 || count < 16) {
@@ -2668,11 +2203,8 @@ static int gxm_stream_offset(const void *vertices,unsigned count,const void *rec
     *offset=(unsigned)start;return 1;
 }
 
-#include "gx_gear_packets.inc"
-
-static void gxm_draw(const GxDrawCall *d) {
+void gxm_draw(const GxDrawCall *d) {
     if (!gxm.ready || !d || !d->dc || !d->tc || !d->verts || d->nverts <= 0 || d->nverts > GX_MAX_BATCH_VERTS) return;
-    if (gear_scope && !gear_accept) gear_drain();
     int actor_reference = rt_enabled ? rt_actor_reference != 0 :
         (&g_smbita_actor_reference && g_smbita_actor_reference);
     if (!actor_reference && !static_draw_visible(d)) {
@@ -2725,31 +2257,16 @@ static void gxm_draw(const GxDrawCall *d) {
     int alpha_strategy = SMBITA_ALPHA_STANDARD;
     int blend_elided = 0;
     stage_render=smbita_render_policy(main_game_render,c->mode[0]!=0 && c->mode[1]==0,
-        diagnostic.pass,stage_probe.enabled && !stage_probe.live && stage_probe.active,
-        stage_probe.active ? stage_probe.passes[stage_probe.pass].render : STAGE_RENDER_NORMAL);
+        diagnostic.pass,0,STAGE_RENDER_NORMAL);
     if (actor_reference && stage_render==STAGE_RENDER_SAFE_ALPHA)
         stage_render=STAGE_RENDER_NORMAL;
     if (rt_enabled && zgx.capturing && zgx.capturing->render_policy != stage_render)
         zgx.capturing->failed = 1;
-    if(stage_probe.enabled && stage_probe.active) ++stage_probe.draws;
-    if (gear_scope) {
-        if (gear_accept && !particle_path && !actor_reference && gear_enqueue(d, stage_render)) return;
-        gear_drain();
-    }
     NativeDrawPacket *packet = particle_path || zgx.capturing || actor_reference ?
         NULL : native_packet_slot(d,stage_render);
     if (packet && native_packet_match(packet,d,stage_render)) {
         ++native_packet_hits;
-        if (stage_render==STAGE_RENDER_SAFE_ALPHA) {
-            ++safe_scene_draws;
-            const unsigned strategy=packet->alpha_strategy;
-            stage_probe.alpha_zero += strategy==SMBITA_ALPHA_BLEND_ZERO;
-            stage_probe.alpha_white += strategy==SMBITA_ALPHA_BLEND_WHITE;
-            stage_probe.alpha_fast += strategy==SMBITA_ALPHA_THRESHOLD;
-            stage_probe.blend_elided += packet->blend_elided!=0;
-            stage_probe.alpha_elided += packet->alpha_elided || strategy>=SMBITA_ALPHA_BLEND_ZERO;
-            stage_probe.alpha_kept += !packet->alpha_elided && strategy<SMBITA_ALPHA_BLEND_ZERO;
-        }
+        if (stage_render==STAGE_RENDER_SAFE_ALPHA) ++safe_scene_draws;
         native_packet_fragment_update(packet,c,t,0);
         flush_batch();
         gxm.cur_fverts+=(unsigned)d->nverts;
@@ -2792,17 +2309,10 @@ static void gxm_draw(const GxDrawCall *d) {
                         gxm.blend_type,gxm.blend_src,gxm.blend_dst,gxm.blend_op)
                     ? SMBITA_ALPHA_BLEND_WHITE : SMBITA_ALPHA_THRESHOLD;
             }
-            stage_probe.alpha_zero += alpha_strategy==SMBITA_ALPHA_BLEND_ZERO;
-            stage_probe.alpha_white += alpha_strategy==SMBITA_ALPHA_BLEND_WHITE;
-            stage_probe.alpha_fast += alpha_strategy==SMBITA_ALPHA_THRESHOLD;
-            alpha_audit_draw(d,bound,opaque,minimum,properties,&proof,alpha_strategy);
             /* At alpha 1, source-over writes exactly the source RGBA. */
             blend_elided = (properties & SMBITA_GX_ALPHA_OPAQUE) &&
                 gxm.blend_type == GX_BM_BLEND && gxm.blend_src == GX_BL_SRCALPHA &&
                 gxm.blend_dst == GX_BL_INVSRCALPHA && gxm.blend_op == 0;
-            stage_probe.blend_elided += blend_elided != 0;
-            stage_probe.alpha_elided += alpha_elided || alpha_strategy>=SMBITA_ALPHA_BLEND_ZERO;
-            stage_probe.alpha_kept += !alpha_elided && alpha_strategy<SMBITA_ALPHA_BLEND_ZERO;
         }
     }
     if (story_select_scene && smbita_core0_feature(SMBITA_CORE0_STORY_UI_ALPHA) &&
@@ -2832,7 +2342,7 @@ static void gxm_draw(const GxDrawCall *d) {
     if (diagnostic.mask_menu_dim_color) blend_key |= BLEND_KEY_NO_COLOR_WRITES;
     /* GX's depth-only minimap quad leaves RGB intact. The GXM blend patch
      * normally still writes alpha, which would make a cached rectangle opaque. */
-    if (map_cache.active && blend_key &&
+    if (minimap_cache_active() && blend_key &&
         gxm.blend_info.colorFunc == SCE_GXM_BLEND_FUNC_ADD &&
         gxm.blend_info.colorSrc == SCE_GXM_BLEND_FACTOR_ZERO &&
         gxm.blend_info.colorDst == SCE_GXM_BLEND_FACTOR_ONE)
@@ -3000,7 +2510,7 @@ unsigned smbita_gxm_minimap_terrain_limit(void) {
     return GX_MAX_BATCH_VERTS;
 }
 
-void smbita_gxm_draw_minimap_terrain(const GxDrawCall *draw) {
+void rt_raw_draw_minimap_terrain(const GxDrawCall *draw) {
     int blend_type = gxm.blend_type, blend_src = gxm.blend_src;
     int blend_dst = gxm.blend_dst, blend_op = gxm.blend_op;
     int compare = gxm.depth_cmp, depth_func = gxm.depth_func, depth_write = gxm.depth_upd;
@@ -3014,7 +2524,7 @@ void smbita_gxm_draw_minimap_terrain(const GxDrawCall *draw) {
     gxm_blend(blend_type, blend_src, blend_dst, blend_op);
 }
 
-void *smbita_gxm_stage_atlas_create(const void *pixels, unsigned width, unsigned height, unsigned levels) {
+void *rt_raw_stage_atlas_create(const void *pixels, unsigned width, unsigned height, unsigned levels) {
     if (!levels) return gxm_tex_create(pixels, (int)width, (int)height, GX_CLAMP, GX_CLAMP, 0);
     if (!gxm.ready || levels != 4) return NULL;
     size_t bytes = smbita_rgb565_mip_prefix_bytes(width, height, levels);
@@ -3054,13 +2564,13 @@ void *smbita_gxm_stage_atlas_create(const void *pixels, unsigned width, unsigned
     return tex;
 }
 
-void smbita_gxm_stage_atlas_destroy(void *texture) {
+void rt_raw_stage_atlas_destroy(void *texture) {
     gxm_tex_destroy(texture);
 }
 
-int smbita_gxm_draw_material_batch(GxDrawCall *draw, void *const *handles,
+int rt_raw_draw_material_batch(GxDrawCall *draw, void *const *handles,
                                   unsigned count, int cull) {
-    if (!gxm.ready || material_shader_unavailable || background.active || stage_probe.active ||
+    if (!gxm.ready || material_shader_unavailable || background.active ||
         diagnostic.trace_current || !gxm.depth_cmp || !gxm.depth_upd ||
         count < 2 || count > 7 || !draw->dc->mode[0] || draw->dc->mode[1] ||
         draw->tc->misc[0] != 1 || draw->tc->misc[1]) return 0;
@@ -3088,7 +2598,6 @@ int smbita_gxm_draw_material_batch(GxDrawCall *draw, void *const *handles,
     }
     SceGxmFragmentProgram *fp = get_blended_frag(fe, ve, gxm.blend_key);
     if (!fp) return 0;
-    if (gear_scope) gear_drain();
     ensure_scene(0);
     if (!gxm.in_scene) return 0;
     flush_batch();
@@ -3107,7 +2616,7 @@ int smbita_gxm_draw_material_batch(GxDrawCall *draw, void *const *handles,
     return 1;
 }
 
-int smbita_gxm_draw_stage_atlas(GxDrawCall *draw, GxDrawConsts *constants,
+int rt_raw_draw_stage_atlas(GxDrawCall *draw, GxDrawConsts *constants,
                                 void *texture, int cull, int atlas_addressing) {
     if (!gxm.ready || !texture || background.active ||
         diagnostic.trace_current || !gxm.depth_cmp || !gxm.depth_upd) return 0;
@@ -3121,7 +2630,6 @@ int smbita_gxm_draw_stage_atlas(GxDrawCall *draw, GxDrawConsts *constants,
     if (!ve || !fe) return 0;
     SceGxmFragmentProgram *fp = get_blended_frag(fe, ve, 0);
     if (!fp) return 0;
-    if (gear_scope) gear_drain();
     ensure_scene(0);
     if (!gxm.in_scene) return 0;
 
@@ -3141,8 +2649,7 @@ int smbita_gxm_draw_stage_atlas(GxDrawCall *draw, GxDrawConsts *constants,
     return gxm.errors == errors;
 }
 
-static uint64_t gxm_copy_tex(void **handle, int x, int y, int w, int h, int dw, int dh, int cf) {
-    if (gear_scope) gear_drain();
+uint64_t gxm_copy_tex(void **handle, int x, int y, int w, int h, int dw, int dh, int cf) {
     /* Avoid mid-frame sceGxm scene splits that cause white flashes / 4.5 ms stalls;
      * returning 0 lets gx_core fall back cleanly without disturbing the active scene. */
     (void)handle; (void)x; (void)y; (void)w; (void)h; (void)dw; (void)dh; (void)cf;
@@ -3156,7 +2663,7 @@ unsigned smbita_whale_capture_skip(void) {
 }
 
 unsigned smbita_park_stage_profile_frame(void) {
-    return !rt_enabled && stage_probe.stage_id == 228 && gxm.prof_frames % 30u == 14u ? gxm.prof_frames + 1 : 0;
+    return !rt_enabled && hitch_scene.stage == 228 && gxm.prof_frames % 30u == 14u ? gxm.prof_frames + 1 : 0;
 }
 /* The stability test keeps the format coverage from the last played build. */
 int smbita_gxm_expanded_efb_formats(void) { return 1; }
@@ -3174,7 +2681,7 @@ float *smbita_gxm_stream_reserve(unsigned count) {
     return result;
 }
 
-static int gxm_copy_tex_result(uint64_t ticket, void *raw, void *conv, int wait) {
+int gxm_copy_tex_result(uint64_t ticket, void *raw, void *conv, int wait) {
     (void)conv;
     if (wait < 0) return -1;
     if (wait == 0) return 0;
@@ -3182,28 +2689,26 @@ static int gxm_copy_tex_result(uint64_t ticket, void *raw, void *conv, int wait)
     return 1;
 }
 
-static int gxm_read_pixels(int x, int y, int w, int h, int z, void *out) {
-    if (gear_scope) gear_drain();
+int gxm_read_pixels(int x, int y, int w, int h, int z, void *out) {
     (void)x; (void)y; (void)w; (void)h; (void)z; (void)out;
     return 0;
 }
 
-static int gxm_read_pixels_box(int x, int y, int w, int h, int dw, int dh, void *out) {
-    if (gear_scope) gear_drain();
+int gxm_read_pixels_box(int x, int y, int w, int h, int dw, int dh, void *out) {
     (void)x; (void)y; (void)w; (void)h; (void)dw; (void)dh; (void)out;
     return 0;
 }
 
-static int gxm_read_frame(unsigned char **rgb, int *w, int *h) { (void)rgb; (void)w; (void)h; return 0; }
-static int gxm_capture(void) { return 0; }
-static void gxm_restore(float b) { (void)b; }
-static void gxm_begin_frame(void) { ensure_scene(0); }
-static void gxm_resize(int w, int h) { (void)w; (void)h; }
-static void gxm_vsync(int on) { gxm.vsync = on ? 1 : 0; }
+int gxm_read_frame(unsigned char **rgb, int *w, int *h) { (void)rgb; (void)w; (void)h; return 0; }
+int gxm_capture(void) { return 0; }
+void gxm_restore(float b) { (void)b; }
+void gxm_begin_frame(void) { ensure_scene(0); }
+void gxm_resize(int w, int h) { (void)w; (void)h; }
+void gxm_vsync(int on) { gxm.vsync = on ? 1 : 0; }
 
 /* The menu asks after the new frame's clear has already opened a scene.
  * Finish at the next normal EndScene boundary before releasing stage assets. */
-int smbita_gxm_dev_stage_barrier(void) {
+int rt_raw_dev_stage_barrier(void) {
     if (!gxm.ready) return -1;
     native_packets_enabled=0;
     if (!dev_stage_barrier) {
@@ -3249,8 +2754,7 @@ static void finish_dev_stage_barrier(int rendered,int queued) {
     smbita_frame_log_wake_writer();
 }
 
-static void gxm_present(void) {
-    if (gear_scope) gear_drain();
+void gxm_present(void) {
     if (!gxm.ready) return;
     flush_batch();
     ensure_scene(0);
@@ -3378,7 +2882,6 @@ static void gxm_present(void) {
             if (diagnostic.trace_frames[i] == gxm.prof_frames) diagnostic.trace_current = 1;
         }
     }
-    alpha_audit_end_frame();
     /* Sample per-draw timers on 1 out of 30 frames to avoid ~3000 syscalls/frame. */
     if (!rt_enabled) g_smbita_prof_sample = smbita_load_prof_enabled >= 2 && (gxm.prof_frames % 30u) == 29u;
     const uint64_t frame_time = sceKernelGetSystemTimeWide();
@@ -3386,8 +2889,7 @@ static void gxm_present(void) {
     if (smbita_load_prof_enabled) smbita_load_prof_frame(gxm.prof_frames, frame_time);
     if (!smbita_load_prof_disabled && (gxm.prof_frames % 30u) == 0u &&
         (smbita_load_prof_enabled || diagnostic.trace_current ||
-         (diagnostic.mode != DIAG_OFF && diagnostic.mode != DIAG_NO_MENU_DIM) ||
-         (stage_probe.enabled && !stage_probe.live))) {
+         (diagnostic.mode != DIAG_OFF && diagnostic.mode != DIAG_NO_MENU_DIM))) {
         char packet_line[192];
         int packet_length=snprintf(packet_line,sizeof packet_line,
             "GXM packets frame=%u enabled=%d hits=%u misses=%u fragment_blobs=%u zgx=%u/%u/%u mzgx=%u/%u",
@@ -3495,21 +2997,12 @@ static void gxm_present(void) {
         }
         if (length > 0 && length < (int)sizeof row) {
             if (frame_time) length += (int)smbita_load_prof_format(row + length, sizeof row - (size_t)length);
-            if (stage_probe.enabled) {
-                const char *pass = stage_probe.whole_window ? stage_probe.passes[stage_probe.pass].name : "outside";
-                int added = snprintf(row + length, sizeof row - (size_t)length,
-                    " stage_id=%d stage_pass=%s stage_draws=%u alpha_elided=%u alpha_kept=%u blend_elided=%u alpha_zero=%u alpha_white=%u alpha_fast=%u alpha_audit=%u",
-                    stage_probe.stage_id, pass, stage_probe.draws, stage_probe.alpha_elided, stage_probe.alpha_kept, stage_probe.blend_elided,
-                    stage_probe.alpha_zero,stage_probe.alpha_white,stage_probe.alpha_fast,alpha_audit.window_rows);
-                length = added >= 0 ? length + added : 0;
-            }
             if (length > 0 && length < (int)sizeof row) smbita_frame_log_submit(row, (size_t)length);
         }
         smbita_render_prof_flush(gxm.prof_frames);
     }
     if ((gxm.prof_frames % 30u) == 0u) {
         if (!rt_enabled && &g_smbita_face_pairs) g_smbita_face_pairs = 0;
-        gear_report();
         platform_report();
         retained_report();
         unsigned quality_mask = smbita_scene_quality_mask();
@@ -3545,8 +3038,6 @@ static void gxm_present(void) {
             smbita_prepared_gma_hits = 0;
         }
         alpha_memo_hits = 0;
-        if (stage_probe.enabled) stage_probe_next_window();
-        alpha_audit.window_rows=0;
         diagnostic.end_scene_us = diagnostic.display_queue_us = 0;
         gxm.queue_stalls = gxm.queue_tested = gxm.queue_gpu_pending = 0;
         diagnostic.dropped = 0;
@@ -3579,8 +3070,7 @@ static void gxm_present(void) {
     }
 }
 
-static void gxm_shutdown(void) {
-    gear_shutdown();
+void gxm_shutdown(void) {
     if (!rt_enabled && smbita_backdrop_shutdown) smbita_backdrop_shutdown();
     if (!rt_enabled && smbita_world_atlas_stop) smbita_world_atlas_stop();
     if (gxm.in_scene) flush_batch();
@@ -3623,4 +3113,3 @@ static void gxm_shutdown(void) {
     gxm.ready = 0;
 }
 
-#include "gx_gxm_thread.inc"

@@ -1,3 +1,5 @@
+#include "gxm_internal.h"
+
 /* Zero-GX direct native GXM shape cache (v5).
  *
  * Bypasses avdisp material setup, gx_core TEV/matrix rebuilds, and gxm_draw
@@ -12,106 +14,7 @@
  * - Supports live s_custom_tex_mtx (unlocks scrolling lava/water/gear textures).
  * - Uses validated byte offsets for fast memcpy uniform writes (zero SDK calls). */
 
-enum {
-    ZGX_SLOTS = 4096u,
-    ZGX_MAX_DRAWS = 4u,
-    ZGX_FRAG_WORDS = 96u,
-    ZGX_MODELS = 512u,
-    ZGX_MODEL_POOL = 4096u
-};
-
-typedef struct {
-    VertEntry *ve;
-    FragEntry *fe;
-    SceGxmFragmentProgram *fp;
-    GxmTexture *tex[8];
-    SceGxmTexture tex_desc[8];
-    const void *vbo;
-    unsigned nverts;
-    int prim;
-    int cull_gx;
-    int no_cull;
-    unsigned frag_bytes;
-    float frag_blob[ZGX_FRAG_WORDS];
-    int16_t fog_off;
-    int16_t fog_col_off;
-    int16_t v_mat_off;
-    int16_t v_amb_off;
-    int16_t v_texmtx_off[4];
-    uint8_t tex_mask;
-    uint8_t needs_lights;
-    uint8_t texmtx_mask;
-    uint8_t scroll_texmtx_mask;
-    uint8_t amb_scalable;
-    uint16_t specular_coords;
-    float mat[4];
-    float amb[4];
-    float base_amb[3]; /* zd->amb[c] / captured_ambient[c] */
-    float texmtx[4][16];
-} ZeroGxDraw;
-
-typedef struct {
-    const void *shape;
-    unsigned vbo_gen;
-    unsigned tex_gen;
-    unsigned render_policy;
-    unsigned light_mask;
-    int light_attn;
-    unsigned avdisp_mode;
-    uint32_t in_blend_key;
-    int depth_cmp;
-    int depth_func;
-    int depth_upd;
-    float ambient[3];
-    float shape_base_amb[3];
-    int acmp[4];
-    const GxmTexture *retained_texture;
-    uint8_t fog_type;
-    uint8_t needs_lights;
-    uint8_t amb_scalable;
-    uint8_t is_deform;
-    uint8_t specular;
-    uint8_t ready;
-    uint8_t failed;
-    uint8_t draw_count;
-    ZeroGxDraw draws[ZGX_MAX_DRAWS];
-} ZeroGxEntry;
-
-typedef struct {
-    const void *model;
-    unsigned vbo_gen;
-    unsigned tex_gen;
-    unsigned render_policy;
-    unsigned light_mask;
-    int light_attn;
-    unsigned avdisp_mode;
-    uint32_t in_blend_key;
-    int depth_cmp;
-    int depth_func;
-    int depth_upd;
-    float ambient[3];
-    uint8_t fog_type;
-    int acmp[4];
-    uint8_t shape_fog_off;
-    uint8_t needs_lights;
-    uint8_t amb_scalable;
-    uint8_t ready;
-    uint8_t failed;
-    uint16_t first_draw;
-    uint16_t draw_count;
-    uint16_t orig_draw_count;
-} ZeroGxModel;
-
-static struct {
-    ZeroGxEntry entries[ZGX_SLOTS];
-    ZeroGxModel models[ZGX_MODELS];
-    ZeroGxDraw model_pool[ZGX_MODEL_POOL];
-    unsigned model_pool_used;
-    ZeroGxEntry *capturing;
-    unsigned tex_gen;
-    unsigned hits, misses, map_hits;
-    unsigned model_hits, draws_merged;
-} zgx;
+ZeroGxState zgx;
 
 extern void *smbita_gx_retained_texture(const GXTexObj *) __attribute__((weak));
 static unsigned retained_candidates, retained_hits, retained_captures;
@@ -123,7 +26,7 @@ extern unsigned smbita_gx_zgx_specular_coords(void);
 extern void smbita_gx_zgx_specular_matrices(float matrices[4][16]);
 void render_end_frame(void);
 
-static void zgx_shape_base_ambient(const void *shape, float out[3]) {
+void zgx_shape_base_ambient(const void *shape, float out[3]) {
     const uint8_t *raw = (const uint8_t *)shape;
     uint32_t flags = 0;
     memcpy(&flags, raw, sizeof flags);
@@ -136,14 +39,14 @@ static void zgx_shape_base_ambient(const void *shape, float out[3]) {
     }
 }
 
-void smbita_gxm_zgx_invalidate(void) {
+void rt_raw_zgx_invalidate(void) {
     ++zgx.tex_gen;
     if (!zgx.tex_gen) zgx.tex_gen = 1u;
     zgx.capturing = NULL;
     zgx.model_pool_used = 0;
 }
 
-static void zgx_init_minimap_shader(void) {
+void zgx_init_minimap_shader(void) {
     if (!zgx.tex_gen) zgx.tex_gen = 1u;
 }
 
@@ -192,7 +95,7 @@ static SceGxmCullMode zgx_cull_mode(int gx_cull) {
     return SCE_GXM_CULL_CCW;
 }
 
-static void zgx_record_draw(VertEntry *ve, FragEntry *fe, SceGxmFragmentProgram *fp,
+void zgx_record_draw(VertEntry *ve, FragEntry *fe, SceGxmFragmentProgram *fp,
                             const GxDrawCall *d, const GxDrawConsts *c, const GxTevConsts *t) {
     ZeroGxEntry *e = zgx.capturing;
     if (!e || e->failed) return;
@@ -371,10 +274,8 @@ static void zgx_record_draw(VertEntry *ve, FragEntry *fe, SceGxmFragmentProgram 
     ++e->draw_count;
 }
 
-static unsigned zgx_current_render_policy(void) {
-    return smbita_render_policy(main_game_render, 1, diagnostic.pass,
-        stage_probe.enabled && !stage_probe.live && stage_probe.active,
-        stage_probe.active ? stage_probe.passes[stage_probe.pass].render : STAGE_RENDER_NORMAL);
+unsigned zgx_current_render_policy(void) {
+    return smbita_render_policy(main_game_render, 1, diagnostic.pass, 0, STAGE_RENDER_NORMAL);
 }
 
 static void zgx_capture_begin_impl(const void *shape, const float ambient[3],
@@ -382,8 +283,7 @@ static void zgx_capture_begin_impl(const void *shape, const float ambient[3],
                                    int shape_fog_off, float mat_alpha, int is_deform) {
     zgx.capturing = NULL;
     if (!gxm.ready || !shape || mat_alpha != 1.0f || diagnostic.trace_current || diagnostic.mask_menu_dim_color ||
-        (diagnostic.mode != DIAG_OFF && diagnostic.mode != DIAG_NO_MENU_DIM) ||
-        (!alpha_audit.captured && alpha_audit.stage_frames == 90 && stage_probe.in_stage1))
+        (diagnostic.mode != DIAG_OFF && diagnostic.mode != DIAG_NO_MENU_DIM))
         return;
     const GxDrawConsts *dc = NULL;
     const GxTevConsts *tc = NULL;
@@ -482,7 +382,7 @@ static void zgx_upload_vertex_uniforms(const VertEntry *ve, void *vb,
     }
 }
 
-static int zgx_submit_draws(const ZeroGxDraw *draws, unsigned count, const GxDrawConsts *dc,
+int zgx_submit_draws(const ZeroGxDraw *draws, unsigned count, const GxDrawConsts *dc,
                             const GxTevConsts *tc, const float ambient[3],
                             int amb_changed, const float *custom_tex_mtx, int threaded,
                             const float *specular) {
@@ -580,8 +480,7 @@ static int zgx_replay_impl(const void *shape, const float ambient[3],
                           int shape_fog_off, const float *custom_tex_mtx, float mat_alpha,
                           const GxmTexture *retained_texture) {
     if (!gxm.ready || !shape || mat_alpha != 1.0f || diagnostic.trace_current || diagnostic.mask_menu_dim_color ||
-        (diagnostic.mode != DIAG_OFF && diagnostic.mode != DIAG_NO_MENU_DIM) ||
-        (!alpha_audit.captured && alpha_audit.stage_frames == 90 && stage_probe.in_stage1))
+        (diagnostic.mode != DIAG_OFF && diagnostic.mode != DIAG_NO_MENU_DIM))
         return 0;
     const GxDrawConsts *dc = NULL;
     const GxTevConsts *tc = NULL;
@@ -624,10 +523,10 @@ int smbita_gxm_zgx_replay(const void *shape, const float ambient[3],
                           shape_fog_off, custom_tex_mtx, mat_alpha, NULL);
 }
 
-int smbita_gxm_retained_shape(const void *shape, const void *object, const float ambient[3],
+int rt_raw_retained_shape(const void *shape, const void *object, const float ambient[3],
                               unsigned light_mask, int light_attn, unsigned avdisp_mode, int fog_off) {
-    if (!smbita_gx_retained_texture || !gxm.depth_cmp || !gxm.depth_upd || gear_scope ||
-        background.active || stage_probe.active) return 0;
+    if (!smbita_gx_retained_texture || !gxm.depth_cmp || !gxm.depth_upd ||
+        background.active) return 0;
     const GxmTexture *texture = smbita_gx_retained_texture(object);
     if (!texture || texture->min_alpha != 255) return 0;
     ++retained_candidates;
@@ -644,7 +543,7 @@ int smbita_gxm_retained_shape(const void *shape, const void *object, const float
     return -1;
 }
 
-static void retained_report(void) {
+void retained_report(void) {
     if (!(smbita_scene_quality_mask() & SMBITA_RETAINED_WORLD)) return;
     char line[160];
     int n = snprintf(line, sizeof line, "GXM retained_world frame=%u eligible=%u hits=%u captures=%u",
@@ -691,7 +590,7 @@ static ZeroGxModel *zgx_model_alloc(const void *model, int depth_upd, unsigned a
     return victim;
 }
 
-static int zgx_draws_mergeable(const ZeroGxDraw *a, const ZeroGxDraw *b) {
+int zgx_draws_mergeable(const ZeroGxDraw *a, const ZeroGxDraw *b) {
     if (a->ve != b->ve || a->fp != b->fp || a->prim != b->prim ||
         a->cull_gx != b->cull_gx || a->no_cull != b->no_cull ||
         a->tex_mask != b->tex_mask || a->frag_bytes != b->frag_bytes ||
@@ -828,7 +727,7 @@ void smbita_gxm_zgx_model_try_build(const void *model, const void *const *shapes
                 continue;
             }
 
-            uint8_t *dst_vbo = (uint8_t *)smbita_gxm_alloc_static_vbo((size_t)total_v * 64u);
+            uint8_t *dst_vbo = (uint8_t *)rt_raw_alloc_static_vbo((size_t)total_v * 64u);
             if (!dst_vbo) {
                 /* Static VBO full: fall back to unmerged copies for this chunk */
                 for (unsigned k = start; k < i; ++k) {
@@ -878,8 +777,7 @@ int smbita_gxm_zgx_model_replay(const void *model, const float ambient[3],
                                 int shape_fog_off, const float *custom_tex_mtx, float mat_alpha) {
     if (rt_enabled) return 0;
     if (!gxm.ready || !model || mat_alpha != 1.0f || diagnostic.trace_current || diagnostic.mask_menu_dim_color ||
-        (diagnostic.mode != DIAG_OFF && diagnostic.mode != DIAG_NO_MENU_DIM) ||
-        (!alpha_audit.captured && alpha_audit.stage_frames == 90 && stage_probe.in_stage1))
+        (diagnostic.mode != DIAG_OFF && diagnostic.mode != DIAG_NO_MENU_DIM))
         return 0;
 
     const GxDrawConsts *dc = NULL;
@@ -990,8 +888,7 @@ int smbita_gxm_zgx_deform_has(const void *shape, unsigned expected_draws,
                               unsigned avdisp_mode, int shape_fog_off) {
     if (rt_enabled) return 0;
     if (!gxm.ready || !shape || diagnostic.trace_current || diagnostic.mask_menu_dim_color ||
-        (diagnostic.mode != DIAG_OFF && diagnostic.mode != DIAG_NO_MENU_DIM) ||
-        (!alpha_audit.captured && alpha_audit.stage_frames == 90 && stage_probe.in_stage1))
+        (diagnostic.mode != DIAG_OFF && diagnostic.mode != DIAG_NO_MENU_DIM))
         return 0;
     const GxDrawConsts *dc = NULL;
     const GxTevConsts *tc = NULL;

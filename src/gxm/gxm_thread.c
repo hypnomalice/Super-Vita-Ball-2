@@ -1,3 +1,15 @@
+#include "gxm_internal.h"
+
+int rt_enabled;
+SceUID rt_owner = -1, rt_producer = -1;
+unsigned rt_present_drains_static;
+unsigned rt_particle_hint, rt_actor_reference, rt_texmtx2_mask;
+unsigned rt_specular_coords;
+unsigned rt_shader_serial, rt_projection_serial, rt_lighting_serial, rt_fog_serial;
+const GxTevConsts *rt_core_tev;
+GxmTexture *const *rt_draw_textures;
+const SceGxmTexture *rt_draw_descriptors;
+
 /* The game records immutable GX output. The render thread is the sole GXM
  * context owner. Commands in a slot run in order, including partial slots
  * published at resource and stage barriers. */
@@ -60,7 +72,79 @@ static const RtPresent *rt_submitted_frame;
 
 _Static_assert(sizeof(SceGxmTexture) == 16, "GXM texture descriptor ABI");
 
-#include "gx_gxm_thread_delta.inc"
+/* Each end owns its copy. Only changed, shader-visible ranges cross the
+ * queue; an inactive range is refreshed before its next use. */
+typedef struct { GxDrawConsts draw; GxTevConsts tev; } RtConstants;
+typedef struct { uint64_t mask; uint8_t stages, ind_stages; unsigned char data[]; } RtDelta;
+
+enum RtRange { RT_FIXED, RT_STAGE, RT_INDIRECT, RT_TEXMTX, RT_POSTMTX, RT_FRAME_DRAW, RT_FRAME_LIGHTS };
+typedef struct { uint16_t offset, bytes; uint8_t kind, coord; } RtField;
+enum {
+    RT_DRAW_PROJ, RT_DRAW_MV, RT_DRAW_NRM, RT_DRAW_MODE, RT_DRAW_TG, RT_DRAW_TG2,
+    RT_DRAW_ACMP, RT_DRAW_TEV_C0, RT_DRAW_TEV_C1, RT_DRAW_FOG, RT_DRAW_FOG_COLOR,
+    RT_DRAW_EFB_SCALE, RT_DRAW_TEXMTX0
+};
+#define RT_FIELD(member, kind) {offsetof(RtConstants, member), sizeof(((RtConstants *)0)->member), kind, 0}
+#define RT_FIXED_FIELD(member) RT_FIELD(member, RT_FIXED)
+#define RT_ARRAY_FIELD(member, kind, coord) {offsetof(RtConstants, member[coord]), sizeof(((RtConstants *)0)->member[0]), kind, coord}
+#define RT_MATRIX_FIELDS(member, kind) \
+    RT_ARRAY_FIELD(member, kind, 0), RT_ARRAY_FIELD(member, kind, 1), \
+    RT_ARRAY_FIELD(member, kind, 2), RT_ARRAY_FIELD(member, kind, 3), \
+    RT_ARRAY_FIELD(member, kind, 4), RT_ARRAY_FIELD(member, kind, 5), \
+    RT_ARRAY_FIELD(member, kind, 6), RT_ARRAY_FIELD(member, kind, 7)
+static const RtField rt_fields[] = {
+    [RT_DRAW_PROJ] = RT_FIELD(draw.proj, RT_FRAME_DRAW),
+    [RT_DRAW_MV] = RT_FIXED_FIELD(draw.mv),
+    [RT_DRAW_NRM] = RT_FIXED_FIELD(draw.nrm),
+    [RT_DRAW_MODE] = RT_FIXED_FIELD(draw.mode),
+    [RT_DRAW_TG] = RT_FIXED_FIELD(draw.tg),
+    [RT_DRAW_TG2] = RT_FIXED_FIELD(draw.tg2),
+    [RT_DRAW_ACMP] = RT_FIXED_FIELD(draw.acmp),
+    [RT_DRAW_TEV_C0] = RT_FIXED_FIELD(draw.tev_c0),
+    [RT_DRAW_TEV_C1] = RT_FIXED_FIELD(draw.tev_c1),
+    [RT_DRAW_FOG] = RT_FIELD(draw.fog, RT_FRAME_DRAW),
+    [RT_DRAW_FOG_COLOR] = RT_FIELD(draw.fog_color, RT_FRAME_DRAW),
+    [RT_DRAW_EFB_SCALE] = RT_FIELD(draw.efb_scale, RT_FRAME_DRAW),
+    [RT_DRAW_TEXMTX0] = RT_MATRIX_FIELDS(draw.texmtx, RT_TEXMTX),
+    RT_MATRIX_FIELDS(tev.tg_post, RT_POSTMTX),
+    RT_FIXED_FIELD(tev.chan), RT_FIXED_FIELD(tev.chanfn), RT_FIXED_FIELD(tev.mat), RT_FIXED_FIELD(tev.amb),
+    RT_FIELD(tev.lpos, RT_FRAME_LIGHTS), RT_FIELD(tev.ldir, RT_FRAME_LIGHTS), RT_FIELD(tev.lcos, RT_FRAME_LIGHTS),
+    RT_FIELD(tev.ldist, RT_FRAME_LIGHTS), RT_FIELD(tev.lcol, RT_FRAME_LIGHTS),
+    RT_ARRAY_FIELD(tev.cin, RT_STAGE, 0), RT_ARRAY_FIELD(tev.ain, RT_STAGE, 0),
+    RT_ARRAY_FIELD(tev.cop, RT_STAGE, 0), RT_ARRAY_FIELD(tev.aop, RT_STAGE, 0),
+    RT_ARRAY_FIELD(tev.ord, RT_STAGE, 0), RT_FIXED_FIELD(tev.konst), RT_FIXED_FIELD(tev.reg),
+    RT_FIXED_FIELD(tev.misc), RT_ARRAY_FIELD(tev.iord, RT_INDIRECT, 0),
+    RT_FIXED_FIELD(tev.imtx), RT_ARRAY_FIELD(tev.tind, RT_STAGE, 0)
+};
+#undef RT_MATRIX_FIELDS
+#undef RT_ARRAY_FIELD
+#undef RT_FIXED_FIELD
+#undef RT_FIELD
+enum { RT_FIELDS = sizeof(rt_fields) / sizeof(rt_fields[0]) };
+_Static_assert(RT_FIELDS <= 64, "render constant delta mask");
+
+
+static unsigned rt_field_size(const RtField *field, unsigned stages, unsigned ind_stages) {
+    if (field->kind == RT_STAGE) return field->bytes * stages;
+    if (field->kind == RT_INDIRECT) return field->bytes * ind_stages;
+    return field->bytes;
+}
+
+static const unsigned char *rt_field_source(const GxDrawConsts *draw, const GxTevConsts *tev, const RtField *field) {
+    if (field->offset < offsetof(RtConstants, tev)) return (const unsigned char *)draw + field->offset;
+    return (const unsigned char *)tev + (field->offset - offsetof(RtConstants, tev));
+}
+
+static void rt_delta_apply(RtConstants *state, const RtDelta *command) {
+    const unsigned char *data = command->data;
+    for (uint64_t mask = command->mask; mask; mask &= mask - 1u) {
+        const RtField *field = rt_fields + __builtin_ctzll(mask);
+        const unsigned bytes = rt_field_size(field, command->stages, command->ind_stages);
+        memcpy((unsigned char *)state + field->offset, data, bytes);
+        data += bytes;
+    }
+}
+
 
 static struct {
     RtSlot slots[RT_SLOT_COUNT];
@@ -139,7 +223,232 @@ static struct {
     SceGxmTexture descriptors[8];
 } rt_render;
 
-#include "gx_gxm_thread_replay.inc"
+/* The producer owns each ticket's key. The renderer owns its native draws and
+ * publishes the outcome once. Cache generations change only at a drained
+ * resource or static-arena boundary. */
+enum { RT_ZGX_PENDING=1, RT_ZGX_REJECTED=2, RT_ZGX_READY=4, RT_ZGX_LIGHTS=8, RT_ZGX_AMBIENT=16 };
+typedef struct {
+    const void *shape;
+    unsigned vbo_gen, tex_gen, light_mask, mode, policy;
+    int light_attn;
+    RtInts blend, depth;
+    int acmp[4];
+    unsigned fog, deform_draws, specular, live_matrix;
+    float specular_light[3];
+    float material[9];
+} RtZgxKey;
+typedef struct {
+    RtZgxKey key;
+    float ambient[3];
+    unsigned vertices[ZGX_MAX_DRAWS];
+    unsigned capture_frame, attempts, draw_count;
+    atomic_uint result;
+} RtZgxTicket;
+typedef struct { RtZgxKey key; float ambient[3], base_amb[3]; unsigned index; } RtZgxBegin;
+typedef struct { unsigned index, draws; } RtZgxEnd;
+typedef struct {
+    float mv[16], nrm[16], ambient[3];
+    unsigned index, custom, specular;
+    float texmtx[];
+} RtZgxReplay;
+
+static RtZgxTicket rt_tickets[ZGX_SLOTS];
+static unsigned rt_zgx_expected, rt_deform_replays, rt_deform_captures;
+static int rt_zgx_recording = -1;
+
+static void rt_zgx_start_worker(const RtZgxBegin *command) {
+    const RtZgxKey *key = &command->key;
+    ZeroGxEntry *entry = &zgx.entries[command->index];
+    memset(entry, 0, sizeof *entry);
+    zgx.capturing = NULL;
+    if (!gxm.ready || key->tex_gen != zgx.tex_gen || key->vbo_gen != gxm.static_vbo_generation ||
+        diagnostic.trace_current || diagnostic.mask_menu_dim_color ||
+        (!key->deform_draws && key->policy != zgx_current_render_policy())) return;
+    entry->shape = key->shape;
+    entry->vbo_gen = key->vbo_gen;
+    entry->tex_gen = key->tex_gen;
+    entry->render_policy = key->policy;
+    entry->light_mask = key->light_mask;
+    entry->light_attn = key->light_attn;
+    entry->avdisp_mode = key->mode;
+    entry->in_blend_key = gxm.blend_key;
+    entry->depth_cmp = key->depth.a;
+    entry->depth_func = key->depth.b;
+    entry->depth_upd = key->depth.c;
+    entry->amb_scalable = 1;
+    entry->is_deform = key->deform_draws != 0;
+    entry->specular = key->specular;
+    entry->fog_type = key->fog;
+    memcpy(entry->acmp, key->acmp, sizeof entry->acmp);
+    memcpy(entry->ambient, command->ambient, sizeof entry->ambient);
+    memcpy(entry->shape_base_amb, command->base_amb, sizeof entry->shape_base_amb);
+    zgx.capturing = entry;
+}
+static void rt_zgx_finish_worker(const RtZgxEnd *command) {
+    ZeroGxEntry *entry = &zgx.entries[command->index];
+    unsigned result = RT_ZGX_REJECTED | (unsigned)(entry->failed ? entry->failed : 7) << 8;
+    if (zgx.capturing == entry && !entry->failed && command->draws &&
+        entry->draw_count == command->draws &&
+        (!entry->is_deform || rt_tickets[command->index].key.deform_draws == command->draws)) {
+        entry->ready = 1;
+        rt_tickets[command->index].draw_count = entry->draw_count;
+        if (entry->is_deform) ++rt_deform_captures;
+        for (unsigned i = 0; i < entry->draw_count; ++i)
+            rt_tickets[command->index].vertices[i] = entry->draws[i].nverts;
+        result = RT_ZGX_READY | (entry->needs_lights ? RT_ZGX_LIGHTS : 0) |
+            (entry->amb_scalable ? RT_ZGX_AMBIENT : 0);
+    }
+    zgx.capturing = NULL;
+    atomic_store_explicit(&rt_tickets[command->index].result, result, memory_order_release);
+}
+static void rt_zgx_replay_worker(const RtZgxReplay *command) {
+    const ZeroGxEntry *entry = &zgx.entries[command->index];
+    if (!entry->ready || gxm.static_vbo_generation != entry->vbo_gen || zgx.tex_gen != entry->tex_gen ||
+        gxm.blend_key != entry->in_blend_key || gxm.depth_cmp != entry->depth_cmp ||
+        gxm.depth_func != entry->depth_func || gxm.depth_upd != entry->depth_upd ||
+        entry->render_policy != zgx_current_render_policy()) {
+        gxm_fail("threaded native packet generation or raster state", -1);
+        return;
+    }
+    GxDrawConsts *dc = &rt_render.constants.draw;
+    float saved_mv[16], saved_nrm[16];
+    memcpy(saved_mv, dc->mv, sizeof saved_mv);
+    memcpy(saved_nrm, dc->nrm, sizeof saved_nrm);
+    memcpy(dc->mv, command->mv, sizeof dc->mv);
+    memcpy(dc->nrm, command->nrm, sizeof dc->nrm);
+    const int ambient_changed = memcmp(entry->ambient, command->ambient, sizeof entry->ambient) != 0;
+    const float *specular = command->specular ? command->texmtx + (command->custom ? 12 : 0) : NULL;
+    zgx_submit_draws(entry->draws, entry->draw_count, dc, &rt_render.constants.tev, command->ambient,
+                     ambient_changed, command->custom ? command->texmtx : NULL, 1, specular);
+    memcpy(dc->mv, saved_mv, sizeof dc->mv);
+    memcpy(dc->nrm, saved_nrm, sizeof dc->nrm);
+}
+
+enum { RT_MODEL_SHAPES = 128 };
+typedef struct {
+    float mv[16], nrm[16], ambient[3];
+    unsigned count, ordered, live_matrix;
+    uint16_t indices[];
+} RtZgxModel;
+
+static int rt_zgx_entry_live(const ZeroGxEntry *entry) {
+    return entry->ready && gxm.static_vbo_generation == entry->vbo_gen &&
+        zgx.tex_gen == entry->tex_gen && gxm.blend_key == entry->in_blend_key &&
+        gxm.depth_cmp == entry->depth_cmp && gxm.depth_func == entry->depth_func &&
+        gxm.depth_upd == entry->depth_upd &&
+        (entry->is_deform || entry->render_policy == zgx_current_render_policy());
+}
+
+static void rt_zgx_model_worker(const RtZgxModel *command) {
+    const float *custom = command->live_matrix ?
+        (const float *)(command->indices + ((command->count + 1u) & ~1u)) : NULL;
+    const ZeroGxDraw *draws[RT_MODEL_SHAPES * ZGX_MAX_DRAWS];
+    uint8_t draw_amb_changed[RT_MODEL_SHAPES * ZGX_MAX_DRAWS];
+    unsigned count = 0;
+    for (unsigned i = 0; i < command->count; ++i) {
+        const ZeroGxEntry *entry = &zgx.entries[command->indices[i]];
+        const int changed = memcmp(entry->ambient, command->ambient, sizeof entry->ambient) != 0;
+        if (!rt_zgx_entry_live(entry) || (changed && !entry->amb_scalable)) {
+            gxm_fail("threaded native model state", -1);
+            return;
+        }
+        for (unsigned j = 0; j < entry->draw_count; ++j) {
+            draw_amb_changed[count] = (uint8_t)changed;
+            draws[count++] = &entry->draws[j];
+        }
+    }
+    GxDrawConsts *dc = &rt_render.constants.draw;
+    float mv[16], nrm[16];
+    memcpy(mv, dc->mv, sizeof mv);
+    memcpy(nrm, dc->nrm, sizeof nrm);
+    memcpy(dc->mv, command->mv, sizeof dc->mv);
+    memcpy(dc->nrm, command->nrm, sizeof dc->nrm);
+
+    /* Merge only adjacent complete lists with identical native packets and
+     * adjacent vertex ranges. Strips keep their original restart boundaries. */
+    for (unsigned i = 0; i < count;) {
+        const ZeroGxDraw *first = draws[i];
+        unsigned end = i + 1;
+        unsigned vertices = first->nverts;
+        const unsigned width = first->prim == GXD_TRIANGLES ? 3u : first->prim == GXD_QUADS ? 4u : 0;
+        if (!command->ordered && width && vertices >= width && vertices % width == 0) {
+            for (; end < count; ++end) {
+                const ZeroGxDraw *next = draws[end];
+                if (draw_amb_changed[end] != draw_amb_changed[i] ||
+                    next->nverts < width || next->nverts % width ||
+                    next->nverts > GXM_INDEX_VERTICES - vertices ||
+                    (const uint8_t *)first->vbo + (size_t)vertices * 64u != next->vbo ||
+                    !zgx_draws_mergeable(first, next)) break;
+                vertices += next->nverts;
+            }
+        }
+        ZeroGxDraw merged;
+        if (end > i + 1) {
+            merged = *first;
+            merged.nverts = vertices;
+            first = &merged;
+            zgx.draws_merged += end - i - 1u;
+        }
+        zgx_submit_draws(first, 1, dc, &rt_render.constants.tev, command->ambient,
+                         draw_amb_changed[i], custom, command->ordered, NULL);
+        i = end;
+    }
+    ++zgx.model_hits;
+    memcpy(dc->mv, mv, sizeof dc->mv);
+    memcpy(dc->nrm, nrm, sizeof dc->nrm);
+}
+
+
+typedef struct {
+    float mv[16], nrm[16], ambient[3];
+    unsigned index, draw, vertices;
+    _Alignas(16) float data[];
+} RtZgxDeform;
+
+static void rt_zgx_deform_worker(const RtZgxDeform *command) {
+    const ZeroGxEntry *entry = &zgx.entries[command->index];
+    if (!rt_zgx_entry_live(entry) || !entry->is_deform || command->draw >= entry->draw_count ||
+        command->vertices != entry->draws[command->draw].nverts) {
+        gxm_fail("threaded deformable draw state", -1);
+        return;
+    }
+    ZeroGxDraw draw = entry->draws[command->draw];
+    flush_batch();
+    void *dest;
+    const unsigned count = command->vertices;
+    if (count > DYN_VERTS_PER_SLOT - gxm.dyn_vert_pos) {
+        OverflowVertices *extra = calloc(1, sizeof *extra);
+        if (!extra || !gpu_alloc(&extra->memory, SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE,
+                                (size_t)count * 64u, 0)) {
+            free(extra);
+            gxm_fail("deformable vertex overflow allocation", -1);
+            return;
+        }
+        extra->next = gxm.overflow[gxm.ring_slot];
+        gxm.overflow[gxm.ring_slot] = extra;
+        dest = extra->memory.ptr;
+    } else {
+        const size_t vertex = (size_t)gxm.ring_slot * DYN_VERTS_PER_SLOT + gxm.dyn_vert_pos;
+        dest = (uint8_t *)gxm.dyn_vbo.ptr + vertex * 64u;
+        gxm.dyn_vert_pos += count;
+    }
+    copy_dynamic_vertices(dest, command->data, count, draw.ve->vertex_copy_bytes);
+    draw.vbo = dest;
+
+    GxDrawConsts *dc = &rt_render.constants.draw;
+    float mv[16], nrm[16];
+    memcpy(mv, dc->mv, sizeof mv);
+    memcpy(nrm, dc->nrm, sizeof nrm);
+    memcpy(dc->mv, command->mv, sizeof dc->mv);
+    memcpy(dc->nrm, command->nrm, sizeof dc->nrm);
+    const int changed = memcmp(entry->ambient, command->ambient, sizeof entry->ambient) != 0;
+    if (zgx_submit_draws(&draw, 1, dc, &rt_render.constants.tev, command->ambient, changed, NULL, 2, NULL))
+        ++rt_deform_replays;
+    memcpy(dc->mv, mv, sizeof dc->mv);
+    memcpy(dc->nrm, nrm, sizeof dc->nrm);
+}
+
+
 
 static struct {
     uint64_t segment, active, total_core0, total_core1, total_wait;
@@ -342,7 +651,7 @@ static void rt_consume_draw(const RtDraw *packet) {
     rt_core_tev = NULL;
 }
 
-static void rt_before_present_log(uint64_t now, uint64_t swap) {
+void rt_before_present_log(uint64_t now, uint64_t swap) {
     SmbitaFrameHitch frame = {.frame = gxm.prof_frames, .stage = hitch_scene.stage,
         .gap = hitch_scene.last_present ? now - hitch_scene.last_present : 0, .swap = swap,
         .shader = smbita_hitch_take(LOAD_SHADER_COMPILE)};
@@ -367,7 +676,7 @@ static void rt_before_present_log(uint64_t now, uint64_t swap) {
         smbita_hitch_record(frame, hitch_scene.main, hitch_scene.sub);
 }
 
-static size_t rt_format_metrics(char *line, size_t capacity) {
+size_t rt_format_metrics(char *line, size_t capacity) {
     double divisor = 1000.0 * (rt_stats.frames ? rt_stats.frames : 1);
     int n = snprintf(line, capacity, " core0_ms=%.2f core1_ms=%.2f rt_wait_ms=%.2f rt_barriers=%u rt_arena_kib=%u rt_vertex_kib=%u rt_overflow=%u rt_deform=%u rt_deform_capture=%u rt_capture_max=%u",
                      rt_stats.total_core0 / divisor, rt_stats.total_core1 / divisor,
@@ -1186,7 +1495,7 @@ float *smbita_gxm_rt_deform_reserve(unsigned draw, unsigned vertices) {
     return command->data;
 }
 
-static void rt_zgx_finish_capture(void) {
+void rt_zgx_finish_capture(void) {
     if (rt_zgx_recording < 0) return;
     render_end_frame();
     RtZgxEnd *command = rt_append(RT_ZGX_END, sizeof *command);
@@ -1442,35 +1751,6 @@ static void rt_vsync(int on) {
     else gxm_vsync(on);
 }
 
-#undef smbita_gxm_set_native_packets
-#undef smbita_gxm_particle_register
-#undef smbita_gxm_particle_registered
-#undef smbita_gxm_diagnostic_menu_pass
-#undef smbita_gxm_diagnostic_dim_quad
-#undef smbita_gxm_workload_probe_update
-#undef smbita_gxm_alloc_static_vbo
-#undef smbita_gxm_static_vbo_generation
-#undef smbita_gxm_static_bounds
-#undef smbita_gxm_early_visible
-#undef smbita_gxm_prof_snapshot
-#undef smbita_gxm_prepared_texture
-#undef smbita_gxm_draw_minimap_terrain
-#undef smbita_gxm_stage_atlas_create
-#undef smbita_gxm_stage_atlas_destroy
-#undef smbita_gxm_draw_material_batch
-#undef smbita_gxm_draw_stage_atlas
-#undef smbita_gxm_dev_stage_barrier
-#undef smbita_gxm_background_begin
-#undef smbita_gxm_background_end
-#undef smbita_gxm_background_enabled
-#undef smbita_gxm_world_end
-#undef smbita_gxm_zgx_invalidate
-#undef smbita_gxm_retained_shape
-#undef smbita_gear_begin
-#undef smbita_gear_end
-#undef smbita_gear_sequence_begin
-#undef smbita_gear_sequence_end
-#undef smbita_gear_boundary
 
 void smbita_gxm_background_begin(void) {
     if (!rt_enabled) rt_raw_background_begin();
@@ -1645,11 +1925,6 @@ int smbita_gxm_retained_shape(const void *shape, const void *obj, const float am
                               unsigned lights, int attn, unsigned mode, int fog_off) {
     return rt_enabled ? 0 : rt_raw_retained_shape(shape, obj, ambient, lights, attn, mode, fog_off);
 }
-int smbita_gear_begin(void) { return rt_enabled ? 0 : rt_raw_gear_begin(); }
-void smbita_gear_end(void) { if (!rt_enabled) rt_raw_gear_end(); }
-int smbita_gear_sequence_begin(void) { return rt_enabled ? 0 : rt_raw_gear_sequence_begin(); }
-void smbita_gear_sequence_end(void) { if (!rt_enabled) rt_raw_gear_sequence_end(); }
-void smbita_gear_boundary(void) { if (!rt_enabled) rt_raw_gear_boundary(); }
 void *smbita_gxm_stage_atlas_create(const void *pixels, unsigned w, unsigned h, unsigned levels) {
     return rt_enabled ? NULL : rt_raw_stage_atlas_create(pixels, w, h, levels);
 }

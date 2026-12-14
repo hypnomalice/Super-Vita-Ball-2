@@ -6,7 +6,7 @@ set(_profile_dir "${CMAKE_BINARY_DIR}/pgo-data")
 if(SMBITA_PGO STREQUAL "GENERATE")
     set(_profile_flags "-fprofile-generate=${_profile_dir}" -fno-profile-values
         -fprofile-info-section -fprofile-update=atomic)
-    target_sources(smbita PRIVATE src/vita_pgo.c)
+    target_sources(smbita PRIVATE src/vita/vita_pgo.c)
     target_compile_definitions(smbita PRIVATE SMBITA_PGO_GENERATE=1)
     set(_profile_script "${CMAKE_CURRENT_SOURCE_DIR}/cmake/VitaProfileInfo.ld")
     target_link_options(smbita PRIVATE "-Wl,-T,${_profile_script}")

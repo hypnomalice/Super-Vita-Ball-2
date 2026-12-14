@@ -86,7 +86,7 @@ target_compile_definitions(smbita_game PRIVATE SMBITA_ENABLE_ATTRACT_PLAYBACK=$<
 add_dependencies(smbita_game smbita_text_incs)
 target_include_directories(smbita_game BEFORE PRIVATE
     "${_text_root}/include" "${SMBITA_DECOMP_DIR}/include" "${SMBITA_PC_DIR}/include"
-    "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    ${SMBITA_SRC_INCLUDES})
 
 if(SMBITA_RENDER_CPU_TUNING)
     set(_game_cpu_flags -mcpu=cortex-a9 -mfpu=neon)
@@ -109,7 +109,7 @@ foreach(_file IN LISTS _game_sources)
     set(_math_header "${SMBITA_PC_DIR}/include/pc_detmath.h")
     if(SMBITA_RENDER_CPU_TUNING AND
        (_unit MATCHES "^bg_" OR _unit MATCHES "^(polydisp|ball_draw|light|fog|frustum|rend_efc|bitmap|textdraw|textbox)$"))
-        set(_math_header "${CMAKE_CURRENT_SOURCE_DIR}/src/vita_render_math.h")
+        set(_math_header "${CMAKE_CURRENT_SOURCE_DIR}/src/vita/vita_render_math.h")
         set_property(SOURCE "${_file}" APPEND PROPERTY COMPILE_OPTIONS -fno-math-errno)
     endif()
     set_property(SOURCE "${_file}" APPEND PROPERTY COMPILE_OPTIONS -include "${_math_header}")

@@ -6,7 +6,7 @@ set(_sdk_names
 
 set(_sdk_sources
     "${SMBITA_PC_DIR}/src/platform/pc_text.c"
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/vita_game_compat.c")
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/vita/vita_game_compat.c")
 foreach(_name IN LISTS _sdk_names)
     list(APPEND _sdk_sources "${SMBITA_PC_DIR}/src/game/shim/${_name}.c")
 endforeach()
@@ -40,12 +40,12 @@ endif()
 add_library(smbita_sdk STATIC
     ${_sdk_sources}
     "${_sdk_os_shim}" "${_sdk_dvd_shim}" "${_avdisp}" "${_sdk_musyx_shim}"
-    src/vita_math_context.c)
+    src/vita/vita_math_context.c)
 
 target_include_directories(smbita_sdk BEFORE PRIVATE
     "${SMBITA_DECOMP_DIR}/include" "${SMBITA_PC_DIR}/include"
     "${SMBITA_PC_DIR}/src/game/shim" "${SMBITA_PC_DIR}/third_party/stb"
-    "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    ${SMBITA_SRC_INCLUDES})
 target_compile_options(smbita_sdk PRIVATE
     -fno-builtin -fno-strict-aliasing -mcpu=cortex-a9 -mfpu=neon
     "SHELL:-include \"${SMBITA_PC_DIR}/src/game/shim/gc_intrinsics.h\"")
@@ -53,7 +53,7 @@ target_compile_options(smbita_sdk PRIVATE
 foreach(_file IN LISTS _sdk_sources ITEMS "${_sdk_os_shim}" "${_sdk_dvd_shim}" "${_avdisp}" "${_sdk_musyx_shim}")
     set(_math_header "${SMBITA_PC_DIR}/include/pc_detmath.h")
     if(SMBITA_RENDER_CPU_TUNING AND _file STREQUAL _avdisp)
-        set(_math_header "${CMAKE_CURRENT_SOURCE_DIR}/src/vita_render_math.h")
+        set(_math_header "${CMAKE_CURRENT_SOURCE_DIR}/src/vita/vita_render_math.h")
         set_property(SOURCE "${_file}" APPEND PROPERTY COMPILE_OPTIONS -fbuiltin -fno-math-errno)
     elseif(SMBITA_RENDER_CPU_TUNING AND _file STREQUAL _mathutil)
         # Keep detmath as the default and use native libm only inside render contexts.

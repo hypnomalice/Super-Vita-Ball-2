@@ -20,11 +20,11 @@ def function(source, name):
 def inputs(pc):
     core=(pc/'src/render/gx_core.c').read_text()
     decoder=core[core.index('static uint32_t gx_rgb565('):core.index('/* --perf memory log:')]
-    renderer=(ROOT/'src/gx_gxm.c').read_text()
-    code=function(renderer,'morton_axis')+'\n'+function(renderer,'gxm_tex_create_impl')
-    mip=(ROOT/'src/gx_texture_mips.c').read_text()
+    renderer = (ROOT / "src/gxm/gxm_backend.c").read_text()
+    code = function(renderer, "morton_axis") + "\n" + function(renderer, "gxm_tex_create_impl")
+    mip = (ROOT / "src/gxm/gx_texture_mips.c").read_text()
     # Alpha metadata must track the same production implementation, too.
-    alpha=function((ROOT/'src/gx_alpha.c').read_text(),'smbita_gx_texture_alpha')
+    alpha = function((ROOT / "src/gxm/gx_alpha.c").read_text(), "smbita_gx_texture_alpha")
     return decoder,code,mip,alpha
 
 def version(pc):

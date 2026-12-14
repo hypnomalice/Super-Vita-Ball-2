@@ -1,4 +1,6 @@
-static unsigned uniform_fast_uploads, uniform_api_uploads;
+#include "gxm_internal.h"
+
+unsigned uniform_fast_uploads, uniform_api_uploads;
 
 static void uniform_plan_add_sized(UniformPlan *plan, const SceGxmProgram *program,
                              const SceGxmProgramParameter *parameter,
@@ -71,7 +73,7 @@ static inline void uniform_copy_f32(void *dest, const float *source, unsigned co
     }
 }
 
-static void uniform_plan_upload(const UniformPlan *plan, void *buffer,
+void uniform_plan_upload(const UniformPlan *plan, void *buffer,
                                 const GxDrawConsts *draw, const GxTevConsts *tev,
                                 GxmTexture *const textures[8]) {
     for (unsigned i = 0; i < plan->count; ++i) {
@@ -105,7 +107,7 @@ static void uniform_plan_upload(const UniformPlan *plan, void *buffer,
     }
 }
 
-static void vertex_uniform_plan(VertEntry *e) {
+void vertex_uniform_plan(VertEntry *e) {
     UniformPlan *p = &e->uniforms;
 #define DRAW(field, param, n) uniform_plan_add(p,e->prog,e->param,UNIFORM_DRAW,offsetof(GxDrawConsts,field),n)
 #define TEV(field, param, n) uniform_plan_add(p,e->prog,e->param,UNIFORM_TEV,offsetof(GxTevConsts,field),n)
@@ -124,7 +126,7 @@ static void vertex_uniform_plan(VertEntry *e) {
     uniform_plan_compact(p);
 }
 
-static void fragment_uniform_plan(FragEntry *e) {
+void fragment_uniform_plan(FragEntry *e) {
     UniformPlan *p = &e->uniforms;
 #define DRAW(field, param, n) uniform_plan_add(p,e->prog,e->param,UNIFORM_DRAW,offsetof(GxDrawConsts,field),n)
 #define TEV(field, param, n) uniform_plan_add(p,e->prog,e->param,UNIFORM_TEV,offsetof(GxTevConsts,field),n)
@@ -138,4 +140,97 @@ static void fragment_uniform_plan(FragEntry *e) {
 #undef DRAW
 #undef TEV
     uniform_plan_compact(p);
+}
+
+/* Slot 1 snapshots are immutable until this ring slot's GPU completion word.
+ * Cache only owner-provided mutation serials. Foreign draws always get fresh
+ * storage; no full-state hash or comparison is performed on the draw path. */
+/* Keep warmed fragment programs: moving two fog vectors is not worth
+ * invalidating their cache and introducing new gameplay-time compiles.
+ * The checked shared-fog implementation remains available for a later bank. */
+/* Quarantined after the physical Vita system crash on 2026-12-09.
+ * Successful compilation/reflection did not establish safe GPU execution. */
+int shared_vertex_enabled=0,shared_fragment_enabled=0;
+unsigned shared_uploads,shared_reused,shared_bytes;
+
+static const SceGxmProgramParameter *shared_parameter(const SceGxmProgram *program,const char *name) {
+    const SceGxmProgramParameter *p=sceGxmProgramFindParameterByName(program,name);
+    if(p) return p;
+    size_t length=strlen(name);
+    for(unsigned i=0;i<sceGxmProgramGetParameterCount(program);++i) {
+        p=sceGxmProgramGetParameter(program,i);
+        const char *full=sceGxmProgramParameterGetName(p);size_t n=strlen(full);
+        if(n>=3 && !strcmp(full+n-3,"[0]")) n-=3;
+        if(n>length && full[n-length-1]=='.' && !strncmp(full+n-length,name,length)) return p;
+    }
+    return NULL;
+}
+
+int shared_plan(SceGxmProgram *program,SharedUniforms *out,int fragment) {
+    static const char *const vertex_names[]={"u_proj","u_lpos","u_ldir","u_lcos","u_ldist","u_lcol"};
+    static const unsigned vertex_offsets[]={offsetof(GxDrawConsts,proj),offsetof(GxTevConsts,lpos),
+        offsetof(GxTevConsts,ldir),offsetof(GxTevConsts,lcos),offsetof(GxTevConsts,ldist),offsetof(GxTevConsts,lcol)};
+    const SceGxmProgramParameter *params[6]={0};unsigned counts[6]={0},words=0;
+    unsigned n=fragment?2u:6u;
+    int has_block=0;
+    for(unsigned i=0;i<sceGxmProgramGetParameterCount(program);++i) {
+        const SceGxmProgramParameter *p=sceGxmProgramGetParameter(program,i);
+        if(sceGxmProgramParameterGetCategory(p)==SCE_GXM_PARAMETER_CATEGORY_UNIFORM_BUFFER &&
+           sceGxmProgramParameterGetResourceIndex(p)==1) has_block=1;
+    }
+    if(!has_block) return 0;
+    for(unsigned i=0;i<n;++i) {
+        params[i]=shared_parameter(program,fragment?(i?"u_fog_color":"u_fog"):vertex_names[i]);
+        if(!params[i]) {if(i==0 || fragment) return 0;continue;}
+        if(sceGxmProgramParameterGetContainerIndex(params[i])!=1 ||
+           sceGxmProgramParameterGetType(params[i])!=SCE_GXM_PARAMETER_TYPE_F32) return 0;
+        counts[i]=fragment?4u:(i?param_floats(params[i],32u):16u);
+        unsigned offset=sceGxmProgramParameterGetResourceIndex(params[i]);
+        if(offset>4096 || counts[i]>4096-offset) return 0;
+        if(offset+counts[i]>words) words=offset+counts[i];
+    }
+    memset(out,0,sizeof *out);out->words=(words+3u)&~3u;
+    if(!out->words) return 0;
+    for(unsigned i=0;i<n;++i) if(params[i] && counts[i]) {
+        unsigned source=fragment || i==0 ? UNIFORM_DRAW:UNIFORM_TEV;
+        unsigned offset=fragment?(i?offsetof(GxDrawConsts,fog_color):offsetof(GxDrawConsts,fog)):vertex_offsets[i];
+        uniform_plan_add_sized(&out->plan,program,params[i],source,offset,counts[i],out->words);
+        if(!out->plan.copy[out->plan.count-1].fast) return 0;
+    }
+    /* Unknown live members must not silently consume uninitialised storage.
+     * Only absent/optimised-out light arrays may be omitted. */
+    for(unsigned i=0;i<sceGxmProgramGetParameterCount(program);++i) {
+        const SceGxmProgramParameter *p=sceGxmProgramGetParameter(program,i);
+        if(sceGxmProgramParameterGetCategory(p)!=SCE_GXM_PARAMETER_CATEGORY_UNIFORM ||
+           sceGxmProgramParameterGetContainerIndex(p)!=1) continue;
+        int known=0;for(unsigned j=0;j<n;++j) known|=p==params[j];
+        if(!known) return 0;
+    }
+    return 1;
+}
+
+void shared_dump_layout(const SceGxmProgram *program) {
+    if(!program || !gxm.report) return;
+    for(unsigned i=0;i<sceGxmProgramGetParameterCount(program);++i) {
+        const SceGxmProgramParameter *p=sceGxmProgramGetParameter(program,i);
+        fprintf(gxm.report,"GXM shared ABI category=%u container=%u index=%u type=%u count=%u name=%s\n",
+            (unsigned)sceGxmProgramParameterGetCategory(p),(unsigned)sceGxmProgramParameterGetContainerIndex(p),
+            (unsigned)sceGxmProgramParameterGetResourceIndex(p),(unsigned)sceGxmProgramParameterGetType(p),
+            (unsigned)param_floats(p,4096),sceGxmProgramParameterGetName(p));
+    }
+}
+
+
+int shared_init(FILE *log) {
+    if(!shared_vertex_enabled && !shared_fragment_enabled) {
+        fputs("GXM shared slots withdrawn; driver-managed default uniforms only\n",log);return 0;
+    }
+    for(unsigned i=0;i<DYN_RING_SLOTS;++i) if(!gpu_alloc(&gxm.shared_pool[i],
+        SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE,SHARED_POOL_BYTES,0)) {
+        for(unsigned j=0;j<DYN_RING_SLOTS;++j) gpu_free(&gxm.shared_pool[j]);
+        shared_vertex_enabled=shared_fragment_enabled=0;
+        fputs("GXM shared uniform pools unavailable; default uniforms retained\n",log);return 0;
+    }
+    fputs("GXM shared uniforms: 3 immutable 1 MiB pools; slot 1 layout checked per program\n",log);
+    return 1;
 }

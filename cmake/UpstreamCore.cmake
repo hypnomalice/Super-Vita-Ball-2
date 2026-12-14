@@ -33,7 +33,7 @@ add_custom_command(OUTPUT "${_native_gx_core}"
 
 add_library(smbita_gx_core STATIC "${_native_gx_core}")
 target_include_directories(smbita_gx_core PRIVATE
-    "${SMBITA_PC_DIR}/include" "${SMBITA_PC_DIR}/src/render" "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    "${SMBITA_PC_DIR}/include" "${SMBITA_PC_DIR}/src/render" ${SMBITA_SRC_INCLUDES})
 target_compile_options(smbita_gx_core PRIVATE
     -include "${SMBITA_PC_DIR}/include/pc_detmath.h" -fno-strict-aliasing
     -mcpu=cortex-a9 -mfpu=neon)
