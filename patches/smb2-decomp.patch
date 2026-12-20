@@ -714,7 +714,7 @@
 +                distant_scenery = radius > 0 && depth > radius &&
 +                    480.0f * radius * (depth + off_axis) <
 +                    120.0f * depth * (depth - radius) * g_current_camera->sub28.view.tanHalfFov;
-+                if (detail < 14.0f) detail = 14.0f;
++                if (detail < 22.0f) detail = 22.0f;
 +            }
 +            if (radius > 0 && depth > radius &&
 +                480.0f * radius * (depth + off_axis) <
@@ -2316,15 +2316,16 @@
  
 --- a/src/main_loop/minimap.c
 +++ b/src/main_loop/minimap.c
-@@ -1,3 +1,7 @@
+@@ -1,3 +1,8 @@
 +extern void smbita_gx_minimap_depth_mask(int);
 +extern int smbita_gxm_minimap_cache_route(int, int, int, int, int, int) __attribute__((weak));
 +extern void smbita_gxm_minimap_cache_finish(void) __attribute__((weak));
 +extern void smbita_gxm_world_end(void) __attribute__((weak));
++extern int smbita_controls_perf_mode(void) __attribute__((weak));
  /* The circular stage minimap (SMB1 minimap.c). */
  #include "types.h"
  #include "avdisp.h"
-@@ -397,16 +401,24 @@
+@@ -397,16 +402,24 @@
              bottom = 480;
          scissorTop = top * current_render_mode->efbHeight / 480;
          scissorBottom = bottom * current_render_mode->efbHeight / 480;
@@ -2351,7 +2352,7 @@
          }
          mtx_copy(mtxa->mtxB, savedView);
  
-@@ -419,7 +431,7 @@
+@@ -419,7 +432,7 @@
          g_set_active_light_group(1);
          nl2ngc_set_material_color(1.0f, 1.0f, 1.0f);
  
@@ -2360,7 +2361,7 @@
          {
              scale = (415.0 * lbl_1_data_502E0.size) / 320.0;
              mtxa_from_translate_xyz(0.0f, 0.0f, -1000.0f);
-@@ -539,20 +551,26 @@
+@@ -539,20 +552,26 @@
          params.scaleY = 0.1875f;
          params.flags = 0x100100A;
          params.unk40 = params.x;
@@ -2375,7 +2376,7 @@
 +        if (cache != 2 && (state == 2 || state == 4))
              g_draw_stage();
 -        if (lbl_1_data_502E0.items > 0.0f && events[EVENT_ITEM].state == 2)
-+        if (cache != 2 && lbl_1_data_502E0.items > 0.0f && events[EVENT_ITEM].state == 2)
++        if (cache != 2 && !(smbita_controls_perf_mode && smbita_controls_perf_mode()) && lbl_1_data_502E0.items > 0.0f && events[EVENT_ITEM].state == 2)
              draw_items();
 -        if (events[EVENT_STOBJ].state == 2)
 +        if (cache != 2 && events[EVENT_STOBJ].state == 2)
@@ -2391,7 +2392,7 @@
              mtxa_from_mtxb();
              mtxa_translate(&ball->pos);
              mtxa_sq_from_identity();
-@@ -566,11 +584,14 @@
+@@ -566,11 +585,14 @@
              nl2ngc_draw_model_sort_translucent_alt(g_init_common_gma_buf[1]);
          }
          ord_tbl_draw_nodes();
@@ -4633,8 +4634,8 @@
 +        return;
 +    }
 +    const unsigned count = smbita_options_row_count(page);
-+    const float first = page == VITA_CHEATS ? 153.0f : 114.0f;
-+    const float step = page == VITA_CHEATS ? 34.0f : 21.0f;
++    const float first = page == VITA_CHEATS ? 153.0f : page == VITA_OPTIONS ? 104.0f : 114.0f;
++    const float step = page == VITA_CHEATS ? 34.0f : page == VITA_OPTIONS ? 18.5f : 21.0f;
 +    const int menu = smbita_option_touch_menu(page);
 +    unsigned selected = nested ? smbita_vita_child_row : option_game_data_current_operation.cursor;
 +    if (selected >= count) selected = 0;
@@ -4680,7 +4681,7 @@
 -            textdraw_print(opt->options[*opt->value][locale]);
 -        }
 -    }
-+        textdraw_set_scale(0.83f, 0.9f);
++        textdraw_set_scale(page == VITA_OPTIONS ? 0.78f : 0.83f, page == VITA_OPTIONS ? 0.82f : 0.9f);
 +        textdraw_set_mul_color(focused ? 0xFFFF40U : 0xC0C040U);
 +        textdraw_set_pos(137.0f, y);
 +        textdraw_printf("%s%s", focused ? "> " : "  ", name);

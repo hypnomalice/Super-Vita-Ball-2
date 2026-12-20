@@ -18,7 +18,8 @@ extern int smbita_gxm_rt_model(const void *const *, unsigned, const float[3], un
                                int, unsigned, int) __attribute__((weak));
 extern int smbita_gxm_rt_ordered_model(const void *const *, unsigned, const float[3], unsigned,
                                        int, unsigned, int, float, const float *, const float *,
-                                       unsigned, const float *) __attribute__((weak));
+                                       unsigned, const float *, unsigned, const float *,
+                                       void (*)(unsigned)) __attribute__((weak));
 extern int smbita_gxm_rt_variants_enabled(void) __attribute__((weak));
 extern int smbita_gxm_rt_shape(const void *, const float[3], unsigned, int, unsigned,
                                int, const float *, float, const float *, const float *, unsigned, const float *, void (*)(unsigned), unsigned) __attribute__((weak));

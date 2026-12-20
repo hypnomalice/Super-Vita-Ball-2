@@ -327,7 +327,7 @@ static void rt_zgx_replay_worker(const RtZgxReplay *command) {
 enum { RT_MODEL_SHAPES = 128 };
 typedef struct {
     float mv[16], nrm[16], ambient[3];
-    unsigned count, ordered, live_matrix;
+    unsigned count, ordered, live_matrix, specular;
     uint16_t indices[];
 } RtZgxModel;
 
@@ -340,8 +340,9 @@ static int rt_zgx_entry_live(const ZeroGxEntry *entry) {
 }
 
 static void rt_zgx_model_worker(const RtZgxModel *command) {
-    const float *custom = command->live_matrix ?
-        (const float *)(command->indices + ((command->count + 1u) & ~1u)) : NULL;
+    const float *tail = (const float *)(command->indices + ((command->count + 1u) & ~1u));
+    const float *custom = command->live_matrix ? tail : NULL;
+    const float *specular = command->specular ? tail + (command->live_matrix ? 12u : 0u) : NULL;
     const ZeroGxDraw *draws[RT_MODEL_SHAPES * ZGX_MAX_DRAWS];
     uint8_t draw_amb_changed[RT_MODEL_SHAPES * ZGX_MAX_DRAWS];
     unsigned count = 0;
@@ -390,7 +391,7 @@ static void rt_zgx_model_worker(const RtZgxModel *command) {
             zgx.draws_merged += end - i - 1u;
         }
         zgx_submit_draws(first, 1, dc, &rt_render.constants.tev, command->ambient,
-                         draw_amb_changed[i], custom, command->ordered, NULL);
+                         draw_amb_changed[i], custom, command->ordered, specular);
         i = end;
     }
     ++zgx.model_hits;
@@ -1196,7 +1197,7 @@ static unsigned rt_zgx_base(const RtZgxKey *key) {
 }
 
 static int rt_zgx_start_capture(const RtZgxKey *key, const float ambient[3], unsigned available) {
-    const unsigned cap = rt.game_ready ? 24u : 6u;
+    const unsigned cap = rt.game_ready ? 128u : 6u;
     if ((rt.game_play || rt.game_ready || rt.author_play) && rt.captures_this_frame >= cap) return 0;
     ++rt.captures_this_frame;
     RtZgxTicket *ticket = &rt_tickets[available];
@@ -1322,8 +1323,10 @@ int smbita_gxm_rt_models_enabled(void) {
 static int rt_replay_model(const void *const *shapes, unsigned count, const float ambient[3],
                            unsigned lights, int attn, unsigned mode, int fog_off, int ordered,
                            float alpha, const float *post_mult, const float *post_add,
-                           unsigned live_matrix, const float *custom) {
+                           unsigned live_matrix, const float *custom,
+                           unsigned specular, const float *specular_light, void (*prepare_specular)(unsigned)) {
     if (live_matrix && (!custom || !ordered || (live_matrix != 36 && live_matrix != 45))) return 0;
+    if (specular && (!ordered || !prepare_specular)) return 0;
     if (!smbita_gxm_rt_models_enabled() || count < (ordered ? 1u : 2u) || count > RT_MODEL_SHAPES ||
         rt_zgx_recording >= 0 ||
         !smbita_gx_sync_live_state || !(rt.raster.valid & RT_DP) ||
@@ -1350,6 +1353,8 @@ static int rt_replay_model(const void *const *shapes, unsigned count, const floa
         memcpy(key.material + 5, post_add, 4 * sizeof(float));
     }
     key.live_matrix = live_matrix;
+    key.specular = specular;
+    if (specular_light) memcpy(key.specular_light, specular_light, sizeof key.specular_light);
     uint16_t slots[RT_MODEL_SHAPES];
     unsigned needs_lights = 0;
     static unsigned last_ordered_count;
@@ -1392,12 +1397,15 @@ static int rt_replay_model(const void *const *shapes, unsigned count, const floa
         memcpy(last_ordered_slots, slots, count * sizeof slots[0]);
         last_ordered_count = count;
     }
+    if (specular) prepare_specular(specular);
     if (needs_lights) smbita_gx_sync_live_state(&dc, &tc, 1, fog_off, &fog);
     const GxDrawCall live = {.dc=dc,.tc=tc};
     rt_record_constants(&live, needs_lights ? 2 : 1);
     const unsigned index_bytes = (count * sizeof slots[0] + 3u) & ~3u;
+    const unsigned custom_bytes = live_matrix ? 12u * sizeof(float) : 0u;
+    const unsigned spec_bytes = specular ? 64u * sizeof(float) : 0u;
     RtZgxModel *command = rt_append(RT_ZGX_MODEL_REPLAY, sizeof *command + index_bytes +
-                                  (live_matrix ? 12u * sizeof(float) : 0u));
+                                  custom_bytes + spec_bytes);
     if (smbita_graph_audit_armed)
         for (unsigned i = 0; i < count; ++i) smbita_graph_audit_armed += rt_tickets[slots[i]].draw_count;
     memcpy(command->mv, dc->mv, sizeof command->mv);
@@ -1406,23 +1414,30 @@ static int rt_replay_model(const void *const *shapes, unsigned count, const floa
     command->count = count;
     command->ordered = ordered;
     command->live_matrix = live_matrix;
-    if (live_matrix) memcpy((uint8_t *)command->indices + index_bytes, custom, 12u * sizeof(float));
+    command->specular = specular;
+    if (live_matrix) memcpy((uint8_t *)command->indices + index_bytes, custom, custom_bytes);
+    if (specular) {
+        smbita_gx_zgx_specular_matrices((float (*)[16])((uint8_t *)command->indices + index_bytes + custom_bytes));
+        if (smbita_core0_audit) ++rt.specular_hits;
+    }
     memcpy(command->indices, slots, count * sizeof slots[0]);
     return 1;
 }
 
 int smbita_gxm_rt_model(const void *const *shapes, unsigned count, const float ambient[3],
                         unsigned lights, int attn, unsigned mode, int fog_off) {
-    return rt_replay_model(shapes, count, ambient, lights, attn, mode, fog_off, 0, 1.0f, NULL, NULL, 0, NULL);
+    return rt_replay_model(shapes, count, ambient, lights, attn, mode, fog_off, 0, 1.0f, NULL, NULL, 0, NULL, 0, NULL, NULL);
 }
 
 int smbita_gxm_rt_ordered_model(const void *const *shapes, unsigned count, const float ambient[3],
                                 unsigned lights, int attn, unsigned mode, int fog_off, float alpha,
                                 const float *post_mult, const float *post_add,
-                                unsigned live_matrix, const float *custom) {
+                                unsigned live_matrix, const float *custom,
+                                unsigned specular, const float *specular_light,
+                                void (*prepare_specular)(unsigned)) {
     if (!rt.producer_fast) return 0;
     return rt_replay_model(shapes, count, ambient, lights, attn, mode, fog_off, 1, alpha, post_mult, post_add,
-                           live_matrix, custom);
+                           live_matrix, custom, specular, specular_light, prepare_specular);
 }
 
 static struct {
@@ -1797,7 +1812,10 @@ int smbita_gxm_minimap_cache_route(int left, int top, int right, int bottom, int
     const int reusable = rt.map_valid && rt.map_stage == rt.stage && rt.map_zoom == zoom &&
                          !memcmp(&rt.map_rect, &rect, sizeof rect);
     extern int smbita_play_frame_extra(void);
-    const int due = rt.map_age + 1 >= rt.map_period;
+    extern int smbita_controls_perf_mode(void) __attribute__((weak));
+    const unsigned period = (smbita_controls_perf_mode && smbita_controls_perf_mode() && rt.map_period < 4u)
+        ? 4u : rt.map_period;
+    const int due = rt.map_age + 1 >= period;
     const int extra = smbita_play_frame_extra();
     if (reusable && (!due || extra)) {
         rt.map_deferred = due;

@@ -331,7 +331,8 @@ static uint64_t play_timing_start;
 int smbita_play_catchup_allowed(void) {
     return play_catchup && !smbita_dev_menu_paused() && g_curr_main_mode_name &&
         g_curr_sub_mode_name && !strcmp(g_curr_main_mode_name, "MD_GAME") &&
-        !strcmp(g_curr_sub_mode_name, "SMD_GAME_PLAY_MAIN");
+        (!strcmp(g_curr_sub_mode_name, "SMD_GAME_PLAY_MAIN") ||
+         !strcmp(g_curr_sub_mode_name, "SMD_GAME_READY_MAIN"));
 }
 
 unsigned smbita_plan_play_ticks(int active) {
@@ -598,6 +599,7 @@ int smbita_boot_main_game(FILE *log, const char *iso_path) {
     smbita_disc_preload_stop();
     smbita_texture_cache_stop();
     smbita_frame_log_stop();
+    smbita_gyro_shutdown();
 #endif
 
     if (log) {

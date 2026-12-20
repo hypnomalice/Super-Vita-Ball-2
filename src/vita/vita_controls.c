@@ -14,9 +14,11 @@ static const char *const labels[SMBITA_CONTROL_ROWS] = {"Menu Confirm",
     "Play Cross", "Play Circle", "Play Square", "Play Triangle", "Play L", "Play R", "Play Select", "Reset Controls"};
 static const char *const option_names[SMBITA_OPTION_ROWS] = {
     "Enable Touchscreen", "Enable Back Touchscreen", "Enable Quick Restart on R",
-    "Enable Dev Menu on L+Start", "Swap Joysticks", "Stick Feel"
+    "Enable Dev Menu on L+Start", "Swap Joysticks", "Stick Feel",
+    "Gyro Steering", "Performance Mode"
 };
 static const char *const stick_feel_names[SMBITA_FEEL_COUNT] = {"Vita", "Vita Soft", "GC 1:1"};
+static const char *const gyro_mode_names[SMBITA_GYRO_COUNT] = {"Off", "Low", "Medium", "High"};
 static const char *const option_descriptions[SMBITA_OPTION_ROWS] = {
     "Steer the ball by dragging on the front screen.",
     "Steer the ball by dragging on the rear touchpad.",
@@ -24,6 +26,8 @@ static const char *const option_descriptions[SMBITA_OPTION_ROWS] = {
     "Press L + Start to open the developer stage picker.",
     "Choose which analog stick steers the ball.",
     "Vita softens small inputs. GC 1:1 uses a linear curve.",
+    "Tilt to steer. Select swaps Stick/Gyro, L recenters.",
+    "Trims far props, decorative effects and minimap rate for 60 FPS."
 };
 static const char *const cheat_names[SMBITA_CHEAT_ROWS] = {
     "99 Lives", "99 Continues", "Moonjump on Square", "Gameplay Save State",
@@ -37,10 +41,21 @@ static const char *const cheat_descriptions[SMBITA_CHEAT_ROWS] = {
 static struct {
     unsigned options[SMBITA_STICK_FEEL];
     unsigned stick_feel;
+    unsigned gyro_mode;
+    unsigned perf_mode;
     unsigned deadzone_pct;
     unsigned swap, map[MAPPED_BUTTONS];
     unsigned cheats;
-} config = {{0, 0, 0, 1, 0}, SMBITA_FEEL_VITA, SMBITA_DEADZONE_DEFAULT, 0, {0,1,2,3,4,5,6}, 0};
+} config = {
+    {0, 0, 0, 1, 0},
+    SMBITA_FEEL_VITA,
+    SMBITA_GYRO_OFF,
+    0,
+    SMBITA_DEADZONE_DEFAULT,
+    0,
+    {0, 1, 2, 3, 4, 5, 6},
+    0
+};
 
 int smbita_quick_retry(void);
 int smbita_dev_menu_paused(void) __attribute__((weak));
@@ -51,6 +66,8 @@ void smbita_controls_load(void)
     if (!file) return;
     unsigned options[SMBITA_STICK_FEEL] = {0}, swap, map[MAPPED_BUTTONS], seen = 0;
     unsigned stick_feel = SMBITA_FEEL_VITA;
+    unsigned gyro_mode = SMBITA_GYRO_OFF;
+    unsigned perf_mode = 0;
     unsigned deadzone_pct = SMBITA_DEADZONE_DEFAULT;
     unsigned cheats = 0;
     unsigned version, legacy_picker;
@@ -63,7 +80,7 @@ void smbita_controls_load(void)
             options[SMBITA_RESTART_R] = 0;
             options[SMBITA_DEV_MENU] = legacy_picker != 0;
         }
-    } else if (valid && version >= 2 && version <= 5) {
+    } else if (valid && version >= 2 && version <= 6) {
         valid = fscanf(file, "%u", &swap) == 1 && swap <= 1;
         for (unsigned i = 0; valid && i < SMBITA_STICK_FEEL; ++i)
             valid = fscanf(file, "%u", &options[i]) == 1 && options[i] <= 1;
@@ -80,10 +97,15 @@ void smbita_controls_load(void)
         valid = fscanf(file, "%u", &cheats) == 1 && cheats < (1u << SMBITA_CHEAT_ROWS);
     if (valid && version >= 5)
         valid = fscanf(file, "%u", &deadzone_pct) == 1 && deadzone_pct <= SMBITA_DEADZONE_MAX;
+    if (valid && version >= 6)
+        valid = fscanf(file, "%u %u", &gyro_mode, &perf_mode) == 2 &&
+                gyro_mode < SMBITA_GYRO_COUNT && perf_mode <= 1;
     fclose(file);
     if (valid) {
         memcpy(config.options, options, sizeof options);
         config.stick_feel = stick_feel;
+        config.gyro_mode = gyro_mode;
+        config.perf_mode = perf_mode;
         config.deadzone_pct = deadzone_pct;
         config.swap = swap;
         config.cheats = cheats;
@@ -97,13 +119,14 @@ static int save_controls(void)
     static const char destination[] = SMBITA_DATA_DIR "/controls.txt";
     FILE *file = fopen(temporary, "w");
     if (!file) return 0;
-    int ok = fprintf(file, "SMBITA5 %u", config.swap) > 0;
+    int ok = fprintf(file, "SMBITA6 %u", config.swap) > 0;
     for (unsigned i = 0; ok && i < SMBITA_STICK_FEEL; ++i)
         ok = fprintf(file, " %u", config.options[i]) > 0;
     if (ok) ok = fprintf(file, " %u", config.stick_feel) > 0;
     for (unsigned i = 0; ok && i < MAPPED_BUTTONS; ++i)
         ok = fprintf(file, " %u", config.map[i]) > 0;
-    if (ok) ok = fprintf(file, " %u %u", config.cheats, config.deadzone_pct) > 0;
+    if (ok) ok = fprintf(file, " %u %u %u %u", config.cheats, config.deadzone_pct,
+                         config.gyro_mode, config.perf_mode) > 0;
     if (ok) ok = fputc('\n', file) != EOF;
     if (fclose(file) != 0) ok = 0;
     return ok && rename(temporary, destination) == 0;
@@ -148,6 +171,8 @@ const char *smbita_option_description(unsigned row)
         return "Gentler near the centre, with full tilt at the rim.";
     if (row == SMBITA_STICK_FEEL && config.stick_feel == SMBITA_FEEL_GC)
         return "Uses the original linear GameCube stick mapping.";
+    if (row == SMBITA_GYRO_MODE && config.gyro_mode == SMBITA_GYRO_OFF)
+        return "Off. Enable to tilt-steer (Select swaps Stick/Gyro, L recenters).";
     return row < SMBITA_OPTION_ROWS ? option_descriptions[row] : "";
 }
 
@@ -170,6 +195,8 @@ int smbita_cheat_change(unsigned row)
 
 int smbita_option_enabled(enum SmbitaOption option)
 {
+    if (option == SMBITA_PERF_MODE) return config.perf_mode != 0;
+    if (option == SMBITA_GYRO_MODE) return config.gyro_mode != SMBITA_GYRO_OFF;
     return (unsigned)option < SMBITA_STICK_FEEL && config.options[option] != 0;
 }
 
@@ -177,12 +204,16 @@ const char *smbita_option_value(unsigned row)
 {
     if (row >= SMBITA_OPTION_ROWS) return "";
     if (row == SMBITA_STICK_FEEL) return stick_feel_names[config.stick_feel];
+    if (row == SMBITA_GYRO_MODE) return gyro_mode_names[config.gyro_mode];
+    if (row == SMBITA_PERF_MODE) return config.perf_mode ? "On" : "Off";
     if (row == SMBITA_STEERING_STICK)
         return smbita_option_enabled(SMBITA_STEERING_STICK) ? "Right" : "Left";
     return config.options[row] ? "On" : "Off";
 }
 
 SmbitaStickFeel smbita_controls_stick_feel(void) { return (SmbitaStickFeel)config.stick_feel; }
+SmbitaGyroMode smbita_controls_gyro_mode(void) { return (SmbitaGyroMode)config.gyro_mode; }
+int smbita_controls_perf_mode(void) { return (int)config.perf_mode; }
 unsigned smbita_controls_deadzone_pct(void) { return config.deadzone_pct; }
 
 const char *smbita_controls_deadzone_value(void)
@@ -218,13 +249,24 @@ int smbita_controls_deadzone_reset(void)
 int smbita_option_change(unsigned row, int direction)
 {
     if (row >= SMBITA_OPTION_ROWS) return 0;
-    unsigned *value = row == SMBITA_STICK_FEEL ? &config.stick_feel : &config.options[row];
+    unsigned *value = row == SMBITA_STICK_FEEL ? &config.stick_feel :
+                      row == SMBITA_GYRO_MODE ? &config.gyro_mode :
+                      row == SMBITA_PERF_MODE ? &config.perf_mode :
+                      &config.options[row];
     const unsigned previous = *value;
     if (row == SMBITA_STICK_FEEL)
         *value = (*value + (direction < 0 ? SMBITA_FEEL_COUNT - 1 : 1)) % SMBITA_FEEL_COUNT;
+    else if (row == SMBITA_GYRO_MODE)
+        *value = (*value + (direction < 0 ? SMBITA_GYRO_COUNT - 1 : 1)) % SMBITA_GYRO_COUNT;
     else
         *value ^= 1;
-    if (save_controls()) return 1;
+    if (save_controls()) {
+        if (row == SMBITA_GYRO_MODE) {
+            if (config.gyro_mode == SMBITA_GYRO_OFF) smbita_gyro_shutdown();
+            else smbita_gyro_reset_center();
+        }
+        return 1;
+    }
     *value = previous;
     return 0;
 }
@@ -242,16 +284,19 @@ void smbita_controls_pad(SmbitaPadSample *sample)
     if (!(buttons & (SMB_PAD_CROSS | SMB_PAD_CIRCLE))) menu_swap = config.swap;
     const unsigned retry = SMB_PAD_R;
     const int playing = smbita_gameplay_input_active();
+    const int dev_paused = smbita_dev_menu_paused && smbita_dev_menu_paused();
     const int chord = (buttons & retry) == retry;
     if (playing && smbita_option_enabled(SMBITA_RESTART_R) && chord && !retry_held &&
-        (!smbita_dev_menu_paused || !smbita_dev_menu_paused()) && smbita_quick_retry()) {
+        !dev_paused && smbita_quick_retry()) {
         sample->buttons &= ~retry;
         retry_held = 1;
         return;
     }
     retry_held = chord;
+    smbita_gyro_update(sample, (SmbitaGyroMode)config.gyro_mode, playing, dev_paused);
+    const unsigned effective_buttons = sample->connected ? sample->buttons : 0;
     if (playing) {
-        if (smbita_option_enabled(SMBITA_STEERING_STICK)) {
+        if (!smbita_gyro_engaged() && smbita_option_enabled(SMBITA_STEERING_STICK)) {
             const uint8_t lx = sample->lx, ly = sample->ly;
             sample->lx = sample->rx;
             sample->ly = sample->ry;
@@ -260,10 +305,10 @@ void smbita_controls_pad(SmbitaPadSample *sample)
         }
         for (unsigned i = 0; i < MAPPED_BUTTONS; ++i) sample->buttons &= ~masks[i];
         for (unsigned i = 0; i < MAPPED_BUTTONS; ++i)
-            if (buttons & masks[i]) sample->buttons |= masks[config.map[i]];
+            if (effective_buttons & masks[i]) sample->buttons |= masks[config.map[i]];
     } else if (menu_swap) {
         sample->buttons &= ~(SMB_PAD_CROSS | SMB_PAD_CIRCLE);
-        if (buttons & SMB_PAD_CROSS) sample->buttons |= SMB_PAD_CIRCLE;
-        if (buttons & SMB_PAD_CIRCLE) sample->buttons |= SMB_PAD_CROSS;
+        if (effective_buttons & SMB_PAD_CROSS) sample->buttons |= SMB_PAD_CIRCLE;
+        if (effective_buttons & SMB_PAD_CIRCLE) sample->buttons |= SMB_PAD_CROSS;
     }
 }

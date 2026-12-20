@@ -51,6 +51,7 @@ add_executable(smbita
     src/vita/gc_memory.c
     src/vita/vita_game_boot.c
     src/vita/vita_controls.c
+    src/vita/vita_gyro.c
     src/vita/vita_touch.c
     src/vita/vita_boot_status.c
     src/vita/vita_boot_art.c
@@ -109,7 +110,7 @@ target_link_libraries(smbita PRIVATE
         smbita_game smbita_sdk smbita_gx_core smbita_gxm smbita_audio
         smbita_runtime smbita_detmath smbita_stick smbita_assets
     -Wl,--end-group
-    ScePower_stub SceTouch_stub SceDisplay_stub SceCtrl_stub
+    ScePower_stub SceTouch_stub SceDisplay_stub SceCtrl_stub SceMotion_stub
     SceIofilemgr_stub SceLibKernel_stub
 )
 
@@ -139,7 +140,7 @@ include("${VITASDK}/share/vita.cmake" REQUIRED)
 
 set(_vpk_extra_files "")
 if(SMBITA_RELEASE_PROFILE)
-    foreach(_setting IN ITEMS render_thread=4 core0_fast=1 core0_next=1797865
+    foreach(_setting IN ITEMS render_thread=4 core0_fast=1 core0_next=1830633
             minimap_hz=20 play_catchup=1 scene_resolution=auto load_prof=0 gxm_diag=no-menu-dim)
         string(REPLACE "=" ";" _setting "${_setting}")
         list(GET _setting 0 _name)

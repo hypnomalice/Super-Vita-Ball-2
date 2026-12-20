@@ -1614,7 +1614,7 @@
  
  /* ---- shape drawing (asm 0x8006A52C avdisp_draw_static_shape_now;
   *      SMB1 ref draw_shape, avdisp.c:1304) ---------------------------- */
-@@ -967,14 +1645,21 @@
+@@ -967,14 +1645,24 @@
      GXLoadTexMtxImm(m, 70 /* GX_PTTEXMTX2 */, 0);
  }
  
@@ -1626,6 +1626,9 @@
 +    if ((specular & 1u) && !s_ptTexMtx0Loaded) {
 +        compute_pttexmtx0();
 +        s_ptTexMtx0Loaded = 1;
++    }
++    if ((specular & 2u) && !s_ptTexMtx12Loaded) {
++        compute_pttexmtx12();
 +    }
 +}
 +
@@ -1643,7 +1646,7 @@
  }
  
  /* asm fn_80067C54 (SMB2 diffuse layer): unlike SMB1, the layer word at
-@@ -984,7 +1669,7 @@
+@@ -984,7 +1672,7 @@
   * values leave the stage's color inputs as they were.  Alpha (bits 4-7):
   * 0 prev*tex, 1 prev+tex, 2 prev-tex, 3 prev, 4 tex, 5 1.0 (KASEL_1).
   * E.g. the Monkey Boat water (WAVE_GRID*) adds its second wave layer. */
@@ -1652,7 +1655,7 @@
                                  struct GMATevLayer *layer, int colorIn,
                                  int alphaIn)
  {
-@@ -1051,7 +1736,161 @@
+@@ -1051,7 +1739,161 @@
      tev->texCoordId++;
  }
  
@@ -1815,7 +1818,7 @@
  {
      struct GMATevLayer *layers = (struct GMATevLayer *)((u8 *)model + 0x40);
      struct TevStageInfo tev;
-@@ -1110,7 +1949,19 @@
+@@ -1110,7 +1952,19 @@
          GXSetChanAmbColor(4, amb);
      }
  
@@ -1836,7 +1839,7 @@
          int cin[4] = { 15, 15, 15, colorIn }, ain[4] = { 7, 7, 7, alphaIn };
  
          tev_stage_simple(tev.tevStage, 0xFF, 0xFF, cin, ain, 0);
-@@ -1297,6 +2148,7 @@
+@@ -1297,6 +2151,7 @@
  {
      int textured;
      u32 src, dst;
@@ -1844,7 +1847,7 @@
  
      s_post_in_tev = 0;
      if (s_multi_tc) {       /* previous shape's multi-layer material */
-@@ -1327,8 +2179,26 @@
+@@ -1327,8 +2182,26 @@
  
      {
          /* leave the 2D UI TEV mode (tex*C0+C1); 3D wants vtxcolor*tex */
@@ -1872,7 +1875,7 @@
      }
  
      textured = !(shape->flags & SHAPE_FLAG_SIMPLE_MATERIAL) &&
-@@ -1354,8 +2224,8 @@
+@@ -1354,8 +2227,8 @@
              {0.0f, 1.0f, 0.0f, 0.0f},
              {0.0f, 0.0f, 1.0f, 0.0f},
          };
@@ -1883,7 +1886,7 @@
                           4 /* GX_TG_TEX0 */, 36 /* GX_TEXMTX2 */);
      }
      /* ---- end avdisp texcoord/material state ---- */
-@@ -1372,7 +2242,15 @@
+@@ -1372,7 +2245,15 @@
          extern void fn_80066674(int on);
          fn_80066674(!(shape->flags & (1u << 2)));
      }
@@ -1900,7 +1903,7 @@
  
      /* blend (asm g_something_with_GmaSomeStruct_GXBlendFactor 0x80067AD0,
       * called after the TEV material and its callback): only set when the
-@@ -1414,12 +2292,167 @@
+@@ -1414,12 +2295,166 @@
      return avdisp_hw_cull_to_gx(s_avdisp_mode_374 ^ (list == 0 ? 2u : 1u));
  }
  
@@ -2005,7 +2008,7 @@
 +    }
 +    const int variants = smbita_gxm_rt_variants_enabled && smbita_gxm_rt_variants_enabled();
 +    const int threaded_zgx = smbita_gxm_rt_shapes_enabled && smbita_gxm_rt_shapes_enabled() &&
-+        smbita_gxm_rt_shape && (opaque || variants) && !s_scene_minimap && !g_mtx_trace;
++        smbita_gxm_rt_shape && (opaque || variants) && !g_mtx_trace;
 +    const int neutral_material = s_materialAlpha == 1.0f &&
 +        s_postMult[0] == 1.0f && s_postMult[1] == 1.0f && s_postMult[2] == 1.0f && s_postMult[3] == 1.0f &&
 +        s_postAdd[0] == 0.0f && s_postAdd[1] == 0.0f && s_postAdd[2] == 0.0f && s_postAdd[3] == 0.0f;
@@ -2034,8 +2037,7 @@
 +        }
 +        /* The first world-specular draw must install the model's ramp and
 +         * post matrices in GX. Later shapes can replay their captured TEV. */
-+        if (specular && (!threaded_zgx || !variants || !smbita_core0_feature(1u) ||
-+            ((specular & 2u) && !s_ptTexMtx12Loaded)))
++        if (specular && (!threaded_zgx || !variants || !smbita_core0_feature(1u)))
 +            zgx_ok = 0;
 +        const float *custom_tm = s_avdisp_flag_320 ? smbita_gx_projection5() :
 +                                 s_custom_tex_mtx_on ? &s_custom_tex_mtx[0][0] : NULL;
@@ -2070,7 +2072,7 @@
      int textured = bind_shape_material(model, shape, &col);
      {
          extern long g_mtx_trace;
-@@ -1442,16 +2475,27 @@
+@@ -1442,16 +2477,27 @@
      if (model->flags & GCMF_STITCHING)      /* SMB1 ref avdisp.c:1318 */
          stitch_bind_shape_mtxs(shape->mtxIndices);
  
@@ -2100,7 +2102,7 @@
          dl += shape->dispListSizes[1];
      }
      if (shape->dispListFlags & 0xC) {
-@@ -1462,21 +2506,26 @@
+@@ -1462,21 +2508,26 @@
              stitch_bind_shape_mtxs(extra->mtxIndices);
          if (shape->dispListFlags & (1 << 2)) {
              GXSetCullMode_cached(doubleSided ? CULL_NONE : static_cull(0));
@@ -2129,7 +2131,7 @@
  /* ---- deformable (SKIN / EFFECTIVE) models ----------------------------
   *
   * Layout (derived from the SMB2 asm; offsets relative to the 0x20
-@@ -1517,43 +2566,309 @@
+@@ -1517,43 +2568,309 @@
   * @0x1C.  Each output vertex sums boneCount (u8 @ vertex+0x34) consecutive
   * source entries: position weighted by w, normal UNWEIGHTED (the asm
   * accumulates normals with ps_add, positions with ps_madds0-by-weight). */
@@ -2471,7 +2473,7 @@
  static void emit_indexed_f32(const u32 *w, u32 entries, const u8 *vtxBase,
                               u32 vtxAttrs, const struct DrawColor *col,
                               int textured)
-@@ -1561,6 +2876,7 @@
+@@ -1561,6 +2878,7 @@
      const u32 *end = w + entries;
      int emitTex = textured && (vtxAttrs & (1u << 13));      /* GX_VA_TEX0 */
  
@@ -2479,7 +2481,7 @@
      while (w < end) {
          u32 count = *w++;
          u32 v;
-@@ -1569,7 +2885,30 @@
+@@ -1569,7 +2887,30 @@
              shim_trace("avdisp: bad deformable strip count %u\n", count);
              return;
          }
@@ -2510,7 +2512,7 @@
          for (v = 0; v < count; v++) {
              const float *p = (const float *)(vtxBase + *w++);
  
-@@ -1600,6 +2939,7 @@
+@@ -1600,6 +2941,7 @@
      const u8 *end = stream + entries * 2;
      int emitTex = textured && (vtxAttrs & (1u << 13));      /* GX_VA_TEX0 */
  
@@ -2518,7 +2520,7 @@
      while (p < end) {
          u32 count = rd_u16(p);
          u32 v;
-@@ -1609,7 +2949,38 @@
+@@ -1609,7 +2951,38 @@
              shim_trace("avdisp: bad deformable strip count %u\n", count);
              return;
          }
@@ -2557,7 +2559,7 @@
          for (v = 0; v < count; v++) {
              const u8 *vp = vtxBase + rd_u16(p);
  
-@@ -1641,6 +3012,146 @@
+@@ -1641,6 +3014,146 @@
                                         const u8 *vtxBase, const u8 *stream,
                                         int fmt16)
  {
@@ -2704,7 +2706,7 @@
      struct DrawColor col;
      int textured = bind_shape_material(model, shape, &col);
      int doubleSided = (shape->flags & SHAPE_FLAG_DOUBLE_SIDED) != 0;
-@@ -1672,6 +3183,7 @@
+@@ -1672,6 +3185,7 @@
              stream += entries * 4;
          }
      }
@@ -2712,7 +2714,7 @@
      return stream;
  }
  
-@@ -1702,6 +3214,66 @@
+@@ -1702,6 +3216,77 @@
  }
  
  /* ---- model drawing (asm g_avdisp_draw_model_now1/2/3) ---------------- */
@@ -2729,7 +2731,7 @@
 +    const int surgical = smbita_core0_feature(SMBITA_CORE0_ORDERED_ITEMS) &&
 +        (coin || (deferred && (smbita_lava_fire_scope || smbita_whale_deferred_scope)));
 +    if (!projected_first && !surgical && !smbita_core0_feature(32768u)) return 0;
-+    if ((!projected_first && !coin && !deferred) || !smbita_gxm_rt_ordered_model || s_scene_minimap ||
++    if ((!projected_first && !coin && !deferred) || !smbita_gxm_rt_ordered_model ||
 +        s_custom_material_cb || (s_avdisp_flag_320 && !projected_first) || g_mtx_trace ||
 +        (s_custom_tex_mtx_on && !(deferred && smbita_whale_deferred_scope)) ||
 +        (model->flags & (GCMF_STITCHING | GCMF_SKIN | GCMF_EFFECTIVE)) ||
@@ -2741,6 +2743,7 @@
 +    const void *shapes[32];
 +    unsigned count = 0;
 +    int fog_off = 0;
++    unsigned model_specular = 0;
 +    for (unsigned i = first; i < end; ++i) {
 +        const SmbitaShapePacket *packet = s_scene_shapes + scene->first + i;
 +        const struct GMAShape *shape = packet->shape;
@@ -2750,16 +2753,23 @@
 +        const int fog = !!(shape->flags & 4u);
 +        if (count && fog != fog_off) return 0;
 +        fog_off = fog;
++        unsigned shape_spec = 0;
 +        if (!(shape->flags & SHAPE_FLAG_SIMPLE_MATERIAL)) {
 +            const struct GMATevLayer *layers = (const void *)((const u8 *)model + 0x40);
 +            if (shape->tevLayerCount > 3) return 0;
 +            for (unsigned k = 0; k < shape->tevLayerCount; ++k) {
 +                const unsigned idx = shape->tevLayerIdxs[k];
-+                if (idx >= model->tevLayerCount || (layers[idx].flags &
-+                    (TEV_LAYER_VIEW_SPECULAR | TEV_LAYER_WORLD_SPECULAR | TEV_LAYER_WORLD_SPECULAR2)))
-+                    return 0;
++                if (idx >= model->tevLayerCount) return 0;
++                const unsigned lf = layers[idx].flags;
++                if (lf & (TEV_LAYER_ALPHA_BLEND | TEV_LAYER_TYPE3)) continue;
++                if (lf & TEV_LAYER_VIEW_SPECULAR) shape_spec |= 1u;
++                else if (lf & (TEV_LAYER_WORLD_SPECULAR | TEV_LAYER_WORLD_SPECULAR2)) shape_spec |= 2u;
 +            }
 +        }
++        if (shape_spec && !smbita_core0_feature(1u))
++            return 0;
++        if (count && shape_spec != model_specular) return 0;
++        model_specular = shape_spec;
 +        shapes[count++] = shape;
 +    }
 +    if (!count) return 0;
@@ -2767,19 +2777,22 @@
 +    for (unsigned c = 0; c < 4; ++c)
 +        neutral &= s_postMult[c] == 1.0f && s_postAdd[c] == 0.0f;
 +    if (projected_first && (!neutral || count < 2)) return 0;
++    if (model_specular) material_begin_model(model);
 +    render_end_frame();
 +    const float *custom = projected_first ? smbita_gx_projection5() :
 +        s_custom_tex_mtx_on ? &s_custom_tex_mtx[0][0] : NULL;
 +    return smbita_gxm_rt_ordered_model(shapes, count, s_ambient, s_lightMask, s_lightAttnFn,
 +        s_avdisp_mode_374, fog_off, s_materialAlpha,
 +        neutral ? NULL : s_postMult, neutral ? NULL : s_postAdd,
-+        projected_first ? 45u : custom ? 36u : 0u, custom);
++        projected_first ? 45u : custom ? 36u : 0u, custom,
++        model_specular, (model_specular & 2u) ? s_infLightColor : NULL,
++        smbita_prepare_replay_specular);
 +}
 +#endif
  
  static void draw_model(struct GMAModel *model, int drawOpaque,
                         int drawTranslucent)
-@@ -1735,7 +3307,35 @@
+@@ -1735,7 +3320,35 @@
          }
      }
  
@@ -2816,7 +2829,7 @@
      if (s_custom_material_cb == 0) {  /* asm 0x80069B5C-0x80069B70 */
          /* first shape: the deformable shape headers follow a 0x20 header */
          u8 *first = (u8 *)model + model->headerSize;
-@@ -1744,6 +3344,16 @@
+@@ -1744,6 +3357,16 @@
          s_material_first = 1;
          material_begin_model_blend((struct GMAShape *)first);
      }
@@ -2833,7 +2846,7 @@
      if (model->flags & (GCMF_SKIN | GCMF_EFFECTIVE)) {
          u8 *ph = (u8 *)model + model->headerSize;
  
-@@ -1753,7 +3363,11 @@
+@@ -1753,7 +3376,11 @@
           * game data, PC-only guard). */
          if ((model->flags & GCMF_SKIN) && !(model->flags & 0x40) &&
              !(model->flags & GCMF_16BIT))
@@ -2845,7 +2858,7 @@
          draw_deformable_model(model, ph, drawOpaque, drawTranslucent);
      } else {
          /* SMB1 ref u_iteratively_multiply_model_matrices (avdisp.c:1132):
-@@ -1773,15 +3387,118 @@
+@@ -1773,15 +3400,118 @@
              stitch_bind_shape_mtxs((const u8 *)model + 0x28);
          }
          shape = (struct GMAShape *)((u8 *)model + model->headerSize);
@@ -2865,7 +2878,7 @@
 +            shape = s_scene_shapes[scene->first + model->opaqueShapeCount - 1].next;
 +        } else {
 +            int zgx_m_ok = 0, zgx_m_fog_off = 0, zgx_m_hit = 0;
-+            const int threaded_model = parent_inside && !s_scene_minimap && !s_custom_tex_mtx_on &&
++            const int threaded_model = parent_inside && !s_custom_tex_mtx_on &&
 +                smbita_gxm_rt_models_enabled && smbita_gxm_rt_models_enabled() && smbita_gxm_rt_model;
 +            if ((smbita_scene_zero_gx_enabled() || threaded_model) && drawOpaque && scene &&
 +                model->opaqueShapeCount >= 2 && model->opaqueShapeCount <= 128 &&
@@ -2970,7 +2983,7 @@
              else
                  shape = next_shape(shape);
          }
-@@ -1798,6 +3515,7 @@
+@@ -1798,6 +3528,7 @@
  
      /* asm epilogue: model->flags &= ~0x60 (one-shot draw-hint bits) */
      model->flags &= ~0x60u;
@@ -2978,7 +2991,7 @@
  }
  
  void g_avdisp_draw_model_now1(struct GMAModel *model)  /* all shapes */
-@@ -1869,6 +3587,7 @@
+@@ -1869,6 +3600,7 @@
   * right after by the caller (avdisp_wrap.c g_init_something_with_heaps). */
  void fn_800694F4(void)
  {

@@ -11,13 +11,19 @@ static uint16_t smbita_scene_quality_stages[1000];
 extern int16_t current_stage_id __attribute__((weak));
 static int material_shader_unavailable;
 
+extern int smbita_controls_perf_mode(void) __attribute__((weak));
+
 unsigned smbita_scene_quality_for_stage(unsigned stage) {
+    if (smbita_controls_perf_mode && smbita_controls_perf_mode())
+        return SMBITA_SIMPLIFY_SCENERY | SMBITA_REDUCE_DECORATIVE_EFFECTS;
     if (stage < sizeof smbita_scene_quality_stages / sizeof *smbita_scene_quality_stages &&
         smbita_scene_quality_stages[stage])
         return smbita_scene_quality_stages[stage] - 1u;
     return smbita_scene_quality;
 }
 unsigned smbita_scene_quality_mask(void) {
+    if (smbita_controls_perf_mode && smbita_controls_perf_mode())
+        return SMBITA_SIMPLIFY_SCENERY | SMBITA_REDUCE_DECORATIVE_EFFECTS;
     if (rt_enabled) return 0;
     return smbita_scene_quality_for_stage(&current_stage_id ? (unsigned)current_stage_id : 0);
 }
@@ -152,6 +158,10 @@ void rt_raw_workload_probe_update(int stage_id, int theme, const char *main_mode
         background.requested_tier = SCENE_544;
     } else if (main_mode && !strcmp(main_mode, "MD_AUTHOR")) {
         background.requested_tier = SCENE_640;
+    }
+    if (smbita_controls_perf_mode && smbita_controls_perf_mode() &&
+        main_mode && !strcmp(main_mode, "MD_GAME") && background.requested_tier < SCENE_544) {
+        ++background.requested_tier;
     }
     flush_batch();
     if(stage_id!=native_packet_stage || !sub_mode || strcmp(sub_mode,"SMD_GAME_PLAY_MAIN"))
