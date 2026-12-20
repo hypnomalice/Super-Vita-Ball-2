@@ -36,6 +36,8 @@ int smbita_option_enabled(enum SmbitaOption option);
 int smbita_option_change(unsigned row, int direction);
 SmbitaStickFeel smbita_controls_stick_feel(void);
 SmbitaGyroMode smbita_controls_gyro_mode(void);
+const char *smbita_pause_gyro_label(void);
+int smbita_pause_gyro_step(int direction);
 int smbita_controls_perf_mode(void);
 unsigned smbita_controls_deadzone_pct(void);
 const char *smbita_controls_deadzone_value(void);

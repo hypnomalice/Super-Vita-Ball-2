@@ -2068,12 +2068,20 @@
  
 --- a/src/main_loop/hud.c
 +++ b/src/main_loop/hud.c
-@@ -1,3 +1,4 @@
+@@ -1,3 +1,5 @@
 +#include "vita_touch_ui.h"
++extern const char *smbita_pause_gyro_label(void) __attribute__((weak));
  /* Banner and menu sprites: pause menu, title screen, stage intro, GO, GOAL, continue, game over. */
  #include "types.h"
  #include "ball.h"
-@@ -409,6 +410,8 @@
+@@ -403,12 +405,14 @@
+ #endif
+ #ifndef __MWERKS__
+         if (i == pc_pause_quit_row)
+-            strcpy(text, pc_quit_label());
++            strcpy(text, smbita_pause_gyro_label ? smbita_pause_gyro_label() : pc_quit_label());
+         else
+ #endif
          strcpy(text, lbl_1_data_3B344[menuType][i][locale]);
          x = sprite->x - 48.0f;
          y = sprite->y + z;
@@ -2082,7 +2090,7 @@
          textdraw_set_pos(x, y);
          textdraw_set_mul_color(i == g_related_to_pause_menu_input.selection ? 0xFFFF00 : 0x808000);
          textdraw_set_add_color(((g_related_to_pause_menu_input.flags & 1) && i == g_related_to_pause_menu_input.selection) ? flash : 0);
-@@ -467,7 +470,7 @@
+@@ -467,7 +471,7 @@
      draw_sprite_draw_request(&req);
  }
  
@@ -2091,7 +2099,7 @@
  /* PC port: "B:Quit" next to PRESS START on the title screen, in the style of
   * the menus' button prompts (sel_ngc_sprite.c sprite_button_disp: pad glyph,
   * ':' and the label in the menu font), and the Quit to Desktop yes/no box B
-@@ -497,7 +500,7 @@
+@@ -497,7 +501,7 @@
  }
  #endif
  
@@ -2100,7 +2108,7 @@
  {
      u8 buf[4];
      GXColor color;
-@@ -509,7 +512,7 @@
+@@ -509,7 +513,7 @@
      int counter;
      int step;
      char *const texts[6] = {
@@ -2109,7 +2117,7 @@
          "DR\xDC" "CKE START/PAUSE!",
          "APPUYEZ SUR START/PAUSE",
          "PULSA START/PAUSE",
-@@ -517,7 +520,7 @@
+@@ -517,7 +521,7 @@
          "\x83\x58\x83\x5E\x81\x5B\x83\x67\x83\x7B\x83\x5E\x83\x93\x82\xF0\x89\x9F\x82\xB5\x82\xC4\x82\xCB",
      };
      GXColor colors[2] = { { 0xFF, 0xF0, 0xF0, 0 }, { 0xFF, 0xC0, 0x80, 0 } };
@@ -2118,7 +2126,7 @@
      int pcTitle = (arg0 == 2); /* the title screen (adv.c smd_adv_title_*) */
  #endif
  
-@@ -614,7 +617,7 @@
+@@ -614,7 +618,7 @@
          x += width;
          str++;
      }
@@ -2127,7 +2135,7 @@
      if (pcTitle)
      {
          struct Sprite *s = create_sprite();
-@@ -890,7 +893,7 @@
+@@ -890,7 +894,7 @@
      req.mulColor = ((u8)(255.0f * sprite->opacity) << 24) | 0xFFFFFF;
      req.addColor = 0;
      req.unk30 = -1;
@@ -2561,21 +2569,24 @@
  }
 --- a/src/main_loop/pause_menu.c
 +++ b/src/main_loop/pause_menu.c
-@@ -1,3 +1,4 @@
+@@ -1,3 +1,6 @@
 +#include "vita_touch_ui.h"
++extern int smbita_controls_gyro_mode(void) __attribute__((weak));
++extern int smbita_pause_gyro_step(int direction) __attribute__((weak));
  /* The in-game pause menu: opening it, navigation, and what each item does. */
  #include "types.h"
  #include "ball.h"
-@@ -330,7 +331,7 @@
+@@ -330,7 +333,8 @@
      g_related_to_pause_menu_input.selection = 0;
      g_related_to_pause_menu_input.itemCount = pausemenu_entry_counts[g_related_to_pause_menu_input.menuType];
  #ifndef __MWERKS__
 -    pc_pause_quit_row = g_related_to_pause_menu_input.itemCount++;
-+    pc_pause_quit_row = -1;
++    pc_pause_quit_row = (smbita_controls_gyro_mode && smbita_controls_gyro_mode() != 0)
++        ? g_related_to_pause_menu_input.itemCount++ : -1;
      pc_quit_confirm_close();
  #endif
      g_related_to_pause_menu_input.timer = 0;
-@@ -383,6 +384,9 @@
+@@ -383,6 +387,9 @@
  void check_pause_menu_input(struct Sprite *sprite)
  {
      s8 prevSelection = g_related_to_pause_menu_input.selection;
@@ -2585,17 +2596,46 @@
  
  #ifndef __MWERKS__
      if (pc_pause_quit_confirm_input())
-@@ -415,7 +419,8 @@
+@@ -415,7 +422,25 @@
              call_SoundReqID_arg_1(0x169);
          }
      }
 -    if ((pad_status_groups[g_related_to_pause_menu_input.padId].unk0[2].button & PAD_BUTTON_A)
++    if (pc_pause_quit_row >= 0
++     && g_related_to_pause_menu_input.selection == pc_pause_quit_row
++     && lbl_1_bss_13E8 == 0 && smbita_pause_gyro_step)
++    {
++        if (PAD_REPEAT(g_related_to_pause_menu_input.padId, PAD_BUTTON_LEFT))
++        {
++            smbita_pause_gyro_step(-1);
++            lbl_1_bss_13E8 = 10;
++            call_SoundReqID_arg_1(0x169);
++        }
++        else if (PAD_REPEAT(g_related_to_pause_menu_input.padId, PAD_BUTTON_RIGHT))
++        {
++            smbita_pause_gyro_step(1);
++            lbl_1_bss_13E8 = 10;
++            call_SoundReqID_arg_1(0x169);
++        }
++    }
 +    if ((tapped >= 0 && tapped < g_related_to_pause_menu_input.itemCount)
 +     || (pad_status_groups[g_related_to_pause_menu_input.padId].unk0[2].button & PAD_BUTTON_A)
       || (pad_status_groups[g_related_to_pause_menu_input.padId].unk0[2].button & PAD_BUTTON_B)
       || (pad_status_groups[g_related_to_pause_menu_input.padId].unk0[2].button & 0x1000))
      {
-@@ -471,6 +476,33 @@
+@@ -424,8 +449,9 @@
+          && !(pad_status_groups[g_related_to_pause_menu_input.padId].unk0[2].button & PAD_BUTTON_B)
+          && !(pad_status_groups[g_related_to_pause_menu_input.padId].unk0[2].button & 0x1000))
+         {
+-            pc_quit_confirm_open();
+-            call_SoundReqID_arg_1(0x6E);
++            if (smbita_pause_gyro_step)
++                smbita_pause_gyro_step(1);
++            call_SoundReqID_arg_1(0x169);
+             return;
+         }
+ #endif
+@@ -471,6 +497,33 @@
      }
  }
  
@@ -2629,7 +2669,7 @@
  static inline void pause_resume(void)
  {
      pause_action = 0;
-@@ -588,10 +620,7 @@
+@@ -588,10 +641,7 @@
              pause_resume();
              break;
          case 1:
@@ -2641,7 +2681,7 @@
              break;
          case 2:
              pause_view_or_save_replay(sprite);
-@@ -678,10 +707,7 @@
+@@ -678,10 +728,7 @@
              pause_resume();
              break;
          case 1:

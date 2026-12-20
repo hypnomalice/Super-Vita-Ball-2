@@ -180,10 +180,12 @@ void smbita_gyro_update(SmbitaPadSample *sample, SmbitaGyroMode mode, int playin
 
     /* Pitch forward (-vx) -> +Y stick; roll right around fwd_ref -> +X stick. */
     static const float max_tilt_rad[SMBITA_GYRO_COUNT] = {
-        0.5585f, /* OFF (unused) */
-        0.5585f, /* LOW:  32 deg full tilt */
-        0.4189f, /* MED:  24 deg full tilt */
-        0.2967f  /* HIGH: 17 deg full tilt */
+        0.6981f, /* OFF (unused) */
+        0.6981f, /* VERY LOW:  40 deg full tilt */
+        0.5585f, /* LOW:       32 deg full tilt */
+        0.4189f, /* MEDIUM:    24 deg full tilt */
+        0.2967f, /* HIGH:      17 deg full tilt */
+        0.2094f  /* VERY HIGH: 12 deg full tilt */
     };
     const float inv_max = 1.0f / max_tilt_rad[mode];
     const float roll = (vy * fwd_y + vz * fwd_z) * inv_max;

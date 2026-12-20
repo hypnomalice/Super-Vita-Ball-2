@@ -18,7 +18,9 @@ static const char *const option_names[SMBITA_OPTION_ROWS] = {
     "Gyro Steering", "Performance Mode"
 };
 static const char *const stick_feel_names[SMBITA_FEEL_COUNT] = {"Vita", "Vita Soft", "GC 1:1"};
-static const char *const gyro_mode_names[SMBITA_GYRO_COUNT] = {"Off", "Low", "Medium", "High"};
+static const char *const gyro_mode_names[SMBITA_GYRO_COUNT] = {
+    "Off", "Very Low", "Low", "Medium", "High", "Very High"
+};
 static const char *const option_descriptions[SMBITA_OPTION_ROWS] = {
     "Steer the ball by dragging on the front screen.",
     "Steer the ball by dragging on the rear touchpad.",
@@ -213,6 +215,29 @@ const char *smbita_option_value(unsigned row)
 
 SmbitaStickFeel smbita_controls_stick_feel(void) { return (SmbitaStickFeel)config.stick_feel; }
 SmbitaGyroMode smbita_controls_gyro_mode(void) { return (SmbitaGyroMode)config.gyro_mode; }
+
+const char *smbita_pause_gyro_label(void)
+{
+    static const char *const pause_labels[SMBITA_GYRO_COUNT] = {
+        "Gyro: Off", "Gyro: Very Low", "Gyro: Low", "Gyro: Medium", "Gyro: High", "Gyro: Very High"
+    };
+    return config.gyro_mode < SMBITA_GYRO_COUNT ? pause_labels[config.gyro_mode] : pause_labels[0];
+}
+
+int smbita_pause_gyro_step(int direction)
+{
+    if (config.gyro_mode == SMBITA_GYRO_OFF || config.gyro_mode >= SMBITA_GYRO_COUNT) return 0;
+    const unsigned levels = SMBITA_GYRO_COUNT - 1u;
+    const unsigned previous = config.gyro_mode;
+    const unsigned idx = config.gyro_mode - 1u;
+    config.gyro_mode = 1u + (idx + (direction < 0 ? levels - 1u : 1u)) % levels;
+    if (save_controls()) {
+        smbita_gyro_reset_center();
+        return 1;
+    }
+    config.gyro_mode = previous;
+    return 0;
+}
 int smbita_controls_perf_mode(void) { return (int)config.perf_mode; }
 unsigned smbita_controls_deadzone_pct(void) { return config.deadzone_pct; }
 

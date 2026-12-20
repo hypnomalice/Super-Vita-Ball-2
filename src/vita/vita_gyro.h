@@ -5,9 +5,11 @@
 
 typedef enum {
     SMBITA_GYRO_OFF = 0,
+    SMBITA_GYRO_VERY_LOW,
     SMBITA_GYRO_LOW,
     SMBITA_GYRO_MED,
     SMBITA_GYRO_HIGH,
+    SMBITA_GYRO_VERY_HIGH,
     SMBITA_GYRO_COUNT
 } SmbitaGyroMode;
 
