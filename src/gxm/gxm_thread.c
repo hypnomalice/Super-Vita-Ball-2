@@ -82,7 +82,8 @@ typedef struct { uint16_t offset, bytes; uint8_t kind, coord; } RtField;
 enum {
     RT_DRAW_PROJ, RT_DRAW_MV, RT_DRAW_NRM, RT_DRAW_MODE, RT_DRAW_TG, RT_DRAW_TG2,
     RT_DRAW_ACMP, RT_DRAW_TEV_C0, RT_DRAW_TEV_C1, RT_DRAW_FOG, RT_DRAW_FOG_COLOR,
-    RT_DRAW_EFB_SCALE, RT_DRAW_TEXMTX0
+    RT_DRAW_EFB_SCALE, RT_DRAW_TEXMTX0,
+    RT_TEV_LPOS = RT_DRAW_TEXMTX0 + 20
 };
 #define RT_FIELD(member, kind) {offsetof(RtConstants, member), sizeof(((RtConstants *)0)->member), kind, 0}
 #define RT_FIXED_FIELD(member) RT_FIELD(member, RT_FIXED)
@@ -108,7 +109,7 @@ static const RtField rt_fields[] = {
     [RT_DRAW_TEXMTX0] = RT_MATRIX_FIELDS(draw.texmtx, RT_TEXMTX),
     RT_MATRIX_FIELDS(tev.tg_post, RT_POSTMTX),
     RT_FIXED_FIELD(tev.chan), RT_FIXED_FIELD(tev.chanfn), RT_FIXED_FIELD(tev.mat), RT_FIXED_FIELD(tev.amb),
-    RT_FIELD(tev.lpos, RT_FRAME_LIGHTS), RT_FIELD(tev.ldir, RT_FRAME_LIGHTS), RT_FIELD(tev.lcos, RT_FRAME_LIGHTS),
+    [RT_TEV_LPOS] = RT_FIELD(tev.lpos, RT_FRAME_LIGHTS), RT_FIELD(tev.ldir, RT_FRAME_LIGHTS), RT_FIELD(tev.lcos, RT_FRAME_LIGHTS),
     RT_FIELD(tev.ldist, RT_FRAME_LIGHTS), RT_FIELD(tev.lcol, RT_FRAME_LIGHTS),
     RT_ARRAY_FIELD(tev.cin, RT_STAGE, 0), RT_ARRAY_FIELD(tev.ain, RT_STAGE, 0),
     RT_ARRAY_FIELD(tev.cop, RT_STAGE, 0), RT_ARRAY_FIELD(tev.aop, RT_STAGE, 0),
@@ -162,6 +163,7 @@ static struct {
     GxmTexture *bound[8];
     RtRaster raster;
     RtConstants constants;
+    unsigned live_proj_serial, live_fog_serial, live_light_serial;
     uintptr_t static_base;
     uint64_t began, wait;
     unsigned barriers, bytes, vertex_bytes, overflow;
@@ -1107,6 +1109,7 @@ static void rt_emit_constants(const GxDrawCall *draw, unsigned stages, unsigned 
 }
 
 static void rt_record_ui_constants(const GxDrawCall *draw) {
+    rt.live_proj_serial = rt.live_fog_serial = 0;
     const GxDrawConsts *dc = draw->dc;
     /* A simple UI program has no normal matrix, lighting, or TEV-stage
      * tables. Preserve its draw key and keep the shared delta shadow valid
@@ -1138,6 +1141,43 @@ static void rt_record_ui_constants(const GxDrawCall *draw) {
 static void rt_record_constants(const GxDrawCall *draw, int live_only) {
     const GxDrawConsts *dc = draw->dc;
     const GxTevConsts *tc = draw->tc;
+    if (live_only) {
+        const int core = &g_smbita_core_draw_constants && dc == g_smbita_core_draw_constants &&
+                         &g_smbita_core_tev_constants && tc == g_smbita_core_tev_constants;
+        const unsigned ps = core && &g_smbita_projection_serial ? g_smbita_projection_serial : 0;
+        const unsigned fs = core && &g_smbita_fog_serial ? g_smbita_fog_serial : 0;
+        const unsigned ls = core && &g_smbita_lighting_serial ? g_smbita_lighting_serial : 0;
+        const int draw_same = ps && fs && rt.live_proj_serial == ps && rt.live_fog_serial == fs &&
+            !memcmp(rt.constants.draw.fog, dc->fog, sizeof dc->fog) &&
+            !memcmp(rt.constants.draw.efb_scale, dc->efb_scale, sizeof dc->efb_scale);
+        const int lights_same = live_only < 2 || (ls && rt.live_light_serial == ls);
+        if (draw_same && lights_same) return;
+        static const uint8_t live_indices[9] = {
+            RT_DRAW_PROJ, RT_DRAW_FOG, RT_DRAW_FOG_COLOR, RT_DRAW_EFB_SCALE,
+            RT_TEV_LPOS, RT_TEV_LPOS + 1, RT_TEV_LPOS + 2, RT_TEV_LPOS + 3, RT_TEV_LPOS + 4
+        };
+        const unsigned start = draw_same ? 4u : 0u;
+        const unsigned end = lights_same ? 4u : 9u;
+        unsigned char *shadow = (unsigned char *)&rt.constants;
+        uint64_t mask = 0;
+        unsigned bytes = 0;
+        for (unsigned k = start; k < end; ++k) {
+            const unsigned i = live_indices[k];
+            const RtField *field = rt_fields + i;
+            const unsigned char *source = rt_field_source(dc, tc, field);
+            if (memcmp(shadow + field->offset, source, field->bytes)) {
+                mask |= UINT64_C(1) << i;
+                bytes += field->bytes;
+            }
+        }
+        rt_emit_constants(draw, 0, 0, mask, bytes);
+        if (!draw_same) {
+            rt.live_proj_serial = ps;
+            rt.live_fog_serial = fs;
+        }
+        if (live_only == 2 && !lights_same) rt.live_light_serial = ls;
+        return;
+    }
     const int gx = dc->mode[0] && !dc->mode[1];
     const unsigned stages = !gx ? 0 : tc->misc[0] < 1 ? 1 : tc->misc[0] > 8 ? 8 : tc->misc[0];
     const unsigned ind = !gx || !tc->misc[1] || tc->misc[2] < 0 ? 0 : tc->misc[2] > 4 ? 4 : tc->misc[2];
@@ -1152,9 +1192,6 @@ static void rt_record_constants(const GxDrawCall *draw, int live_only) {
     unsigned bytes = 0;
     for (unsigned i = 0; i < RT_FIELDS; ++i) {
         const RtField *field = rt_fields + i;
-        if (live_only && field->kind != RT_FRAME_DRAW &&
-            !(live_only == 2 && field->kind == RT_FRAME_LIGHTS)) continue;
-
         if ((field->kind == RT_TEXMTX && !(coords & (1u << field->coord))) ||
             (field->kind == RT_POSTMTX && !(post & (1u << field->coord)))) continue;
         const unsigned size = rt_field_size(field, stages, ind);
@@ -1165,6 +1202,14 @@ static void rt_record_constants(const GxDrawCall *draw, int live_only) {
         }
     }
     rt_emit_constants(draw, stages, ind, mask, bytes);
+    if (&g_smbita_core_draw_constants && dc == g_smbita_core_draw_constants &&
+        &g_smbita_core_tev_constants && tc == g_smbita_core_tev_constants) {
+        rt.live_proj_serial = &g_smbita_projection_serial ? g_smbita_projection_serial : 0;
+        rt.live_fog_serial = &g_smbita_fog_serial ? g_smbita_fog_serial : 0;
+        rt.live_light_serial = &g_smbita_lighting_serial ? g_smbita_lighting_serial : 0;
+    } else {
+        rt.live_proj_serial = rt.live_fog_serial = rt.live_light_serial = 0;
+    }
 }
 
 enum { RT_ZGX_WAYS = 8 };
@@ -1254,16 +1299,36 @@ int smbita_gxm_rt_shape(const void *shape, const float ambient[3], unsigned ligh
     key.depth = rt.raster.depth;
     key.policy = STAGE_RENDER_SAFE_ALPHA;
     memcpy(key.acmp, dc->acmp, sizeof key.acmp);
-    const unsigned base = rt_zgx_base(&key);
-    unsigned available = ZGX_SLOTS;
-    for (unsigned probe = 0; probe < RT_ZGX_WAYS * 2; ++probe) {
-        const unsigned i = rt_zgx_slot(base, probe, key.shape);
-        RtZgxTicket *ticket = &rt_tickets[i];
-        if (!ticket->key.shape || ticket->key.tex_gen != key.tex_gen || ticket->key.vbo_gen != key.vbo_gen) {
-            if (available == ZGX_SLOTS) available = i;
-            continue;
+    static uint16_t mru_slots[4];
+    static unsigned mru_next;
+    unsigned found = ZGX_SLOTS;
+    for (unsigned m = 0; m < 4u; ++m) {
+        const unsigned i = mru_slots[m];
+        const RtZgxTicket *ticket = &rt_tickets[i];
+        if (ticket->key.shape == shape && !memcmp(&ticket->key, &key, sizeof key)) {
+            found = i;
+            break;
         }
-        if (memcmp(&ticket->key, &key, sizeof key)) continue;
+    }
+    unsigned available = ZGX_SLOTS;
+    if (found == ZGX_SLOTS) {
+        const unsigned base = rt_zgx_base(&key);
+        for (unsigned probe = 0; probe < RT_ZGX_WAYS * 2; ++probe) {
+            const unsigned i = rt_zgx_slot(base, probe, key.shape);
+            RtZgxTicket *ticket = &rt_tickets[i];
+            if (!ticket->key.shape || ticket->key.tex_gen != key.tex_gen || ticket->key.vbo_gen != key.vbo_gen) {
+                if (available == ZGX_SLOTS) available = i;
+                continue;
+            }
+            if (ticket->key.shape != shape || memcmp(&ticket->key, &key, sizeof key)) continue;
+            found = i;
+            mru_slots[mru_next++ & 3u] = (uint16_t)i;
+            break;
+        }
+    }
+    if (found != ZGX_SLOTS) {
+        const unsigned i = found;
+        RtZgxTicket *ticket = &rt_tickets[i];
         const unsigned result = atomic_load_explicit(&ticket->result, memory_order_acquire);
         if (!(result & RT_ZGX_READY)) {
             const unsigned reason = result >> 8;
@@ -1378,7 +1443,7 @@ static int rt_replay_model(const void *const *shapes, unsigned count, const floa
             for (unsigned probe = 0; probe < RT_ZGX_WAYS * 2; ++probe) {
                 const unsigned i = rt_zgx_slot(base, probe, key.shape);
                 const RtZgxTicket *ticket = &rt_tickets[i];
-                if (memcmp(&ticket->key, &key, sizeof key)) continue;
+                if (ticket->key.shape != key.shape || memcmp(&ticket->key, &key, sizeof key)) continue;
                 const unsigned res = atomic_load_explicit(&ticket->result, memory_order_acquire);
                 if ((res & RT_ZGX_READY) &&
                     ((res & RT_ZGX_AMBIENT) || !memcmp(ticket->ambient, ambient, sizeof ticket->ambient))) {
@@ -1813,8 +1878,8 @@ int smbita_gxm_minimap_cache_route(int left, int top, int right, int bottom, int
                          !memcmp(&rt.map_rect, &rect, sizeof rect);
     extern int smbita_play_frame_extra(void);
     extern int smbita_controls_perf_mode(void) __attribute__((weak));
-    const unsigned period = (smbita_controls_perf_mode && smbita_controls_perf_mode() && rt.map_period < 4u)
-        ? 4u : rt.map_period;
+    const unsigned period = (smbita_controls_perf_mode && smbita_controls_perf_mode() && rt.map_period < 6u)
+        ? 6u : rt.map_period;
     const int due = rt.map_age + 1 >= period;
     const int extra = smbita_play_frame_extra();
     if (reusable && (!due || extra)) {

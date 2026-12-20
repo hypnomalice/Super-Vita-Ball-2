@@ -714,7 +714,7 @@
 +                distant_scenery = radius > 0 && depth > radius &&
 +                    480.0f * radius * (depth + off_axis) <
 +                    120.0f * depth * (depth - radius) * g_current_camera->sub28.view.tanHalfFov;
-+                if (detail < 22.0f) detail = 22.0f;
++                if (detail < 40.0f) detail = 40.0f;
 +            }
 +            if (radius > 0 && depth > radius &&
 +                480.0f * radius * (depth + off_axis) <
@@ -1267,6 +1267,27 @@
  }
  void fn_1_931BC(struct BgPotWork *work)
  {
+--- a/src/main_loop/bg_spa2.c
++++ b/src/main_loop/bg_spa2.c
+@@ -409,6 +409,18 @@
+         }
+     }
+     fn_1_10A69C(NULL);
++}
++
++void smbita_spa2_prepare_texmtx5(void)
++{
++    struct BgSpa2Work *work = world_theme.work;
++    if (work == NULL || work->data == NULL)
++        return;
++    mtxa_push();
++    mtxa_mult_left(work->data->viewShadowMtx);
++    mtxa_to_mtx(work->data->texMtx);
++    mtxa_pop();
++    GXLoadTexMtxImm(work->data->texMtx, 45, 1);
+ }
+ 
+ void fn_1_8CCF8(struct BallEnvArg *arg)
 --- a/src/main_loop/bg_wat2.c
 +++ b/src/main_loop/bg_wat2.c
 @@ -1,3 +1,25 @@
@@ -3935,7 +3956,7 @@
  }
 --- a/src/main_loop/stage_draw.c
 +++ b/src/main_loop/stage_draw.c
-@@ -1,3 +1,12 @@
+@@ -1,3 +1,13 @@
 +#include "vita_load_prof.h"
 +#include "gx_scene_quality.h"
 +extern int smbita_platform_main_view;
@@ -3945,10 +3966,11 @@
 +extern void smbita_rigid_audit_begin(void) __attribute__((weak));
 +extern void smbita_rigid_audit_end(void) __attribute__((weak));
 +extern unsigned smbita_rigid_audit_group __attribute__((weak));
++extern int smbita_controls_perf_mode(void) __attribute__((weak));
  /* Stage drawing (SMB1 stage_draw): stage models, goals, wormholes and stage-specific effects. */
  #include "types.h"
  #include "avdisp.h"
-@@ -131,6 +140,7 @@
+@@ -131,6 +141,7 @@
      }
  }
  
@@ -3956,7 +3978,7 @@
  void g_draw_stage_models(void)
  {
      struct ItemGroup *ig;
-@@ -145,8 +155,14 @@
+@@ -145,8 +156,14 @@
  
      s.unk6 = 6;
      shadow = g_check_some_condition(6);
@@ -3971,7 +3993,7 @@
      for (i = 0; i < stagedef->itemGroupCount; i++, ig++, coll++)
      {
          struct StageModelInstance *inst;
-@@ -161,6 +177,7 @@
+@@ -161,6 +178,7 @@
              mtxa_mult_right(ig->transform);
          mtxLoaded = FALSE;
          refs = coll->modelRefs;
@@ -3979,7 +4001,7 @@
          for (j = 0; j < coll->modelRefCount; j++, refs++)
          {
              if ((*refs)->flags & 8)
-@@ -184,8 +201,17 @@
+@@ -184,8 +202,17 @@
                  avdisp_draw_model_unculled_sort_always(model);
                  g_smth_with_rendefc_reflective_height(0.0f);
              }
@@ -3998,7 +4020,7 @@
              if (coll->textureScroll != NULL)
                  g_something_with_texture_scroll_2(NULL);
              if (shadow)
-@@ -196,13 +222,17 @@
+@@ -196,13 +223,17 @@
                  else
                      s.unk4 = 2;
                  s.model = model;
@@ -4016,7 +4038,7 @@
          mtxa_push();
          for (j = 0; j < stagedef->collHeaders[i].instanceCount; j++, inst++)
          {
-@@ -228,7 +258,10 @@
+@@ -228,7 +259,10 @@
               * view shifted the pairing of the copies after it */
              HFR_TAG(HFR_K_STAGE_INST, j);
              load_gx_pos_nrm_mtx(mtxa->mtxA, 0);
@@ -4027,7 +4049,7 @@
              if (shadow)
              {
                  s.obj = inst;
-@@ -237,12 +270,26 @@
+@@ -237,12 +271,26 @@
                  else
                      s.unk4 = 2;
                  s.model = model;
@@ -4054,7 +4076,16 @@
      }
      g_handle_hardcoded_special_case_stages();
      if (g_some_draw_var != NULL)
-@@ -615,7 +662,8 @@
+@@ -594,7 +642,7 @@
+         drawFunc = ((struct WorldTheme *)&world_theme)->drawFunc;
+         if (drawFunc != NULL)
+         {
+-            if (!(g_some_render_flag & 0x80))
++            if (!(g_some_render_flag & 0x80) && !(smbita_controls_perf_mode && smbita_controls_perf_mode()))
+                 g_yet_another_unk_draw_func(drawFunc);
+             else
+                 drawFunc = NULL;
+@@ -615,7 +663,8 @@
              g_special_handler_for_st348_revolution();
          else
          {
