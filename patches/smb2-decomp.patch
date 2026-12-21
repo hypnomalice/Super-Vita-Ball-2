@@ -842,6 +842,90 @@
      if (scrollActive != 0)
          g_something_with_texture_scroll_2(0);
  }
+--- a/src/main_loop/bg_gear.c
++++ b/src/main_loop/bg_gear.c
+@@ -97,6 +97,18 @@
+ void GXSetTexCopySrc_cached(u16 left, u16 top, u16 width, u16 height);
+ void GXSetTexCopyDst_cached(u16 width, u16 height, int format, u8 mipmap);
+ void GXCopyTex(void *dest, int clear);
++void fn_1_CCB24(void);
++extern int smbita_skip_blank_effect_capture(void) __attribute__((weak));
++extern int smbita_repeat_effect_blank(GXTexObj *, void *, int) __attribute__((weak));
++static int smbita_capture_effect_pixels(void)
++{
++    return !smbita_skip_blank_effect_capture || !smbita_skip_blank_effect_capture();
++}
++static int smbita_reuse_effect_texture(GXTexObj *obj, void *dest, int clear)
++{
++    return !smbita_capture_effect_pixels() && smbita_repeat_effect_blank &&
++           smbita_repeat_effect_blank(obj, dest, clear);
++}
+ void GXInvalidateTexAll(void);
+ void gp_wait_wrapper(void);
+ void GXGetProjectionv(float *proj);
+@@ -664,35 +676,41 @@
+     mtxa_tf_point(&g_some_render_flag.unk4, &g_some_render_flag.unk3C);
+     mtxa_tf_vec(&g_some_render_flag.unk10, &g_some_render_flag.unk48);
+ 
+-    mask = g_smth_with_challenge_mode_var_and_3p();
+-    mtxa_from_mtx(g_ord_tbl_stuff->matrices[0]);
+-    g_set_active_light_group(world_theme.unkAA);
+-    models = work->models;
+-    for (i = work->count; i > 0; i--, models++)
+-    {
+-        model = *models;
+-        if (model->flags & mask)
++    if (smbita_capture_effect_pixels()) {
++        mask = g_smth_with_challenge_mode_var_and_3p();
++        mtxa_from_mtx(g_ord_tbl_stuff->matrices[0]);
++        g_set_active_light_group(world_theme.unkAA);
++        models = work->models;
++        for (i = work->count; i > 0; i--, models++)
+         {
+-            mtxa_from_mtx(g_ord_tbl_stuff->matrices[0]);
+-            mtxa_translate(&model->pos);
+-            mtxa_rotate_z(model->rotZ);
+-            mtxa_rotate_y(model->rotY);
+-            mtxa_rotate_x(model->rotX);
+-            mtxa_scale(&model->scale);
+-            load_gx_pos_nrm_mtx(mtxa->mtxA, 0);
+-            avdisp_draw_model_unculled_sort_auto(model->model);
++            model = *models;
++            if (model->flags & mask)
++            {
++                mtxa_from_mtx(g_ord_tbl_stuff->matrices[0]);
++                mtxa_translate(&model->pos);
++                mtxa_rotate_z(model->rotZ);
++                mtxa_rotate_y(model->rotY);
++                mtxa_rotate_x(model->rotX);
++                mtxa_scale(&model->scale);
++                load_gx_pos_nrm_mtx(mtxa->mtxA, 0);
++                avdisp_draw_model_unculled_sort_auto(model->model);
++            }
+         }
+-    }
+-    ord_tbl_draw_nodes();
++        ord_tbl_draw_nodes();
++    } else {
++        fn_1_CCB24();
++    }
+     g_some_render_flag.flags &= ~4;
+ 
+     GXSetZMode_cached(1, 3, 1);
+     GXSetTexCopySrc_cached(0, 0, width, height);
+     GXSetTexCopyDst_cached(halfWidth, halfHeight, 4, 1);
+-    GXCopyTex(river->reflTexData, 1);
+-    GXInitTexObj(&river->reflTexObj, river->reflTexData, halfWidth, halfHeight, 4, 2, 2, 0);
++    if (!smbita_reuse_effect_texture(&river->reflTexObj, river->reflTexData, 1)) {
++        GXCopyTex(river->reflTexData, 1);
++        GXInitTexObj(&river->reflTexObj, river->reflTexData, halfWidth, halfHeight, 4, 2, 2, 0);
++        GXInvalidateTexAll();
++    }
+     river->texReady = 1;
+-    GXInvalidateTexAll();
+ 
+     *cam = saved;
+     camera_apply_viewport(modeCtrl.currPlayer);
 --- a/src/main_loop/bg_jun2.c
 +++ b/src/main_loop/bg_jun2.c
 @@ -1,3 +1,6 @@
@@ -1242,7 +1326,25 @@
  /* Boiling Pot background: sun lens flare, falling leaves, boiling pots with steam, and the fire. */
  
  #include "types.h"
-@@ -1617,23 +1618,7 @@
+@@ -269,6 +270,17 @@
+ void GXSetTexCopySrc_cached(u16 left, u16 top, u16 width, u16 height);
+ void GXSetTexCopyDst_cached(u16 width, u16 height, int format, u8 mipmap);
+ void GXCopyTex(void *dest, int clear);
++extern int smbita_skip_blank_effect_capture(void) __attribute__((weak));
++extern int smbita_repeat_effect_blank(GXTexObj *, void *, int) __attribute__((weak));
++static int smbita_capture_effect_pixels(void)
++{
++    return !smbita_skip_blank_effect_capture || !smbita_skip_blank_effect_capture();
++}
++static int smbita_reuse_effect_texture(GXTexObj *obj, void *dest, int clear)
++{
++    return !smbita_capture_effect_pixels() && smbita_repeat_effect_blank &&
++           smbita_repeat_effect_blank(obj, dest, clear);
++}
+ void GXInvalidateTexAll(void);
+ void gp_wait_wrapper(void);
+ extern void *stage_heap;
+@@ -1617,23 +1629,7 @@
  
  void fn_1_92E70(void)
  {
@@ -1267,14 +1369,48 @@
  }
  void fn_1_931BC(struct BgPotWork *work)
  {
+@@ -1833,6 +1829,17 @@
+     h = 0x80;
+     w2 = w << 1;
+     h2 = h << 1;
++    if (!smbita_capture_effect_pixels()) {
++        GXSetTexCopySrc_cached(0, 0, w2, h2);
++        GXSetTexCopyDst_cached(w, h, 4, 1);
++        if (!smbita_reuse_effect_texture(&ct->tex, ct->texData, 1)) {
++            GXCopyTex(ct->texData, 1);
++            GXInitTexObj(&ct->tex, ct->texData, w, h, 4, 1, 1, 0);
++            GXInvalidateTexAll();
++        }
++        ct->rendered = 1;
++        return;
++    }
+     GXGetViewportv(vp);
+     GXGetScissor(&scLeft, &scTop, &scWidth, &scHeight);
+     GXSetViewport(0.0f, 0.0f, w2, h2, 0.0f, 1.0f);
 --- a/src/main_loop/bg_spa2.c
 +++ b/src/main_loop/bg_spa2.c
-@@ -409,6 +409,18 @@
-         }
-     }
-     fn_1_10A69C(NULL);
+@@ -125,6 +125,17 @@
+ void GXSetTexCopySrc_cached(u16 left, u16 top, u16 width, u16 height);
+ void GXSetTexCopyDst_cached(u16 width, u16 height, int format, u8 mipmap);
+ void GXCopyTex(void *dest, u8 clear);
++extern int smbita_skip_blank_effect_capture(void) __attribute__((weak));
++extern int smbita_repeat_effect_blank(GXTexObj *, void *, int) __attribute__((weak));
++static int smbita_capture_effect_pixels(void)
++{
++    return !smbita_skip_blank_effect_capture || !smbita_skip_blank_effect_capture();
 +}
-+
++static int smbita_reuse_effect_texture(GXTexObj *obj, void *dest, int clear)
++{
++    return !smbita_capture_effect_pixels() && smbita_repeat_effect_blank &&
++           smbita_repeat_effect_blank(obj, dest, clear);
++}
+ void GXGetViewportv(float *viewport);
+ void GXGetProjectionv(float *proj);
+ void GXInvalidateTexAll(void);
+@@ -411,6 +422,18 @@
+     fn_1_10A69C(NULL);
+ }
+ 
 +void smbita_spa2_prepare_texmtx5(void)
 +{
 +    struct BgSpa2Work *work = world_theme.work;
@@ -1285,9 +1421,72 @@
 +    mtxa_to_mtx(work->data->texMtx);
 +    mtxa_pop();
 +    GXLoadTexMtxImm(work->data->texMtx, 45, 1);
- }
- 
++}
++
  void fn_1_8CCF8(struct BallEnvArg *arg)
+ {
+     struct TevStageInfo sp8 = arg->tev;
+@@ -643,6 +666,7 @@
+     struct BgSpa2Layer *layer = &data->shadow;
+ 
+     layer->ready = 0;
++    memset(&layer->tex, 0, sizeof(layer->tex));
+     layer->texBuf = OSAllocFromHeap(main_heap, GXGetTexBufferSize(0x140, 0xE0, 4, 0, 0));
+     return layer->texBuf != 0;
+ }
+@@ -710,6 +734,19 @@
+         maxX = -10000.0f;
+         maxY = -10000.0f;
+         maxZ = -10000.0f;
++        if (!smbita_capture_effect_pixels()) {
++            mtxa_from_identity();
++            mtxa_to_mtx(layer->mtx);
++            GXSetTexCopySrc_cached(0, 0, width, height);
++            GXSetTexCopyDst_cached(texWidth, texHeight, 4, 1);
++            if (!smbita_reuse_effect_texture(&layer->tex, layer->texBuf, 1)) {
++                GXCopyTex(layer->texBuf, 1);
++                GXInitTexObj(&layer->tex, layer->texBuf, texWidth, texHeight, 4, 0, 0, 0);
++                GXInitTexObjLOD(&layer->tex, 1, 1, 0.0f, 10.0f, 0.0f, 0, 0, 0);
++            }
++            layer->ready = 1;
++            return;
++        }
+         shape = fn_8006991C(boxVtx);
+         if (shape != NULL)
+         {
+@@ -816,6 +853,7 @@
+     struct BgSpa2Layer *layer = &data->spec;
+ 
+     layer->ready = 0;
++    memset(&layer->tex, 0, sizeof(layer->tex));
+     layer->texBuf = OSAllocFromHeap(main_heap, GXGetTexBufferSize(0x80, 0x80, 1, 0, 0));
+     return layer->texBuf != 0;
+ }
+@@ -858,6 +896,24 @@
+         height = 256;
+         texWidth = width >> 1;
+         texHeight = height >> 1;
++        if (!smbita_capture_effect_pixels()) {
++            GXGetProjectionv(spC);
++            mtxa_from_identity();
++            mtxa->mtxA[0][0] = -0.5f * spC[1];
++            mtxa->mtxA[0][2] = 0.5f + 0.5f * spC[2];
++            mtxa->mtxA[1][1] = 0.5f * spC[3];
++            mtxa->mtxA[1][2] = 0.5f + 0.5f * spC[4];
++            mtxa_to_mtx(layer->mtx);
++            GXSetTexCopySrc_cached(0, 0, width, height);
++            GXSetTexCopyDst_cached(texWidth, texHeight, 0x28, 1);
++            if (!smbita_reuse_effect_texture(&layer->tex, layer->texBuf, 1)) {
++                GXCopyTex(layer->texBuf, 1);
++                GXInitTexObj(&layer->tex, layer->texBuf, texWidth, texHeight, 1, 0, 0, 0);
++                GXInitTexObjLOD(&layer->tex, 1, 1, 0.0f, 10.0f, 0.0f, 0, 0, 0);
++            }
++            layer->ready = 1;
++            return;
++        }
+         GXSetViewport(0.0f, 0.0f, width, height, 0.0f, 1.0f);
+         GXSetScissor_cached(0, 0, width, height);
+         GXGetProjectionv(spC);
 --- a/src/main_loop/bg_wat2.c
 +++ b/src/main_loop/bg_wat2.c
 @@ -1,3 +1,25 @@
@@ -2732,11 +2931,12 @@
  void perf_free(void *ptr)
 --- a/src/main_loop/polydisp.c
 +++ b/src/main_loop/polydisp.c
-@@ -1,3 +1,36 @@
+@@ -1,3 +1,37 @@
 +#include "vita_load_prof.h"
 +extern unsigned smbita_world_benchmark_stage;
 +extern unsigned smbita_backdrop_benchmark_stage;
 +extern int smbita_dev_benchmark_active(void);
++extern int smbita_controls_perf_mode(void) __attribute__((weak));
 +#define SMBITA_WORLD_BENCHMARK(phase, call) do { \
 +    if ((phase) == LOAD_RENDER_BACKGROUND && smbita_backdrop_benchmark_stage && \
 +        (int)smbita_backdrop_benchmark_stage == current_stage_id && main_mode == 2 && \
@@ -2769,7 +2969,7 @@
  #include "types.h"
  #include "avdisp.h"
  #include "background.h"
-@@ -13,6 +46,7 @@
+@@ -13,6 +47,7 @@
  #include "mode.h"
  #include "nl2ngc.h"
  #include "pool.h"
@@ -2777,7 +2977,7 @@
  #include "world.h"
  #ifndef __MWERKS__
  #include "frustum.h" /* prototypes: float args must not be promoted to double on x86 */
-@@ -259,21 +293,21 @@
+@@ -259,21 +294,21 @@
      g_some_render_flag.flags &= ~0x11;
      if (g_check_flag_related_to_pausing())
          g_some_render_flag.flags |= 0x10;
@@ -2806,7 +3006,7 @@
      if (dip_switches & 0x20000)
          debug_draw_shadow_textures();
      g_reset_shadow_state();
-@@ -281,7 +315,7 @@
+@@ -281,7 +316,7 @@
          g_something_with_name_entry();
      if (modeCtrl.unk30 <= 1 && events[EVENT_VIEW].state == EV_STATE_INACTIVE
       && events[EVENT_MINIMAP].state == EV_STATE_RUNNING)
@@ -2815,7 +3015,7 @@
      g_set_something3(0);
      g_something_with_raster_state(0);
      if (g_pausemenu_screenshot_requested.requested != 0)
-@@ -692,16 +726,16 @@
+@@ -692,16 +727,16 @@
                  u_reset_light_group_stack(i);
                  if (events[EVENT_REND_EFC].state == EV_STATE_RUNNING
                   || events[EVENT_REND_EFC].state == EV_STATE_SUSPENDED)
@@ -2835,7 +3035,7 @@
                      g_smth_with_rendefc_reflective_height(0.0f);
                  }
                  if (events[EVENT_REND_EFC].state == EV_STATE_RUNNING
-@@ -709,20 +743,20 @@
+@@ -709,20 +744,20 @@
                      g_something_with_rend_efc(0x10);
                  if (events[EVENT_ITEM].state == EV_STATE_RUNNING
                   || events[EVENT_ITEM].state == EV_STATE_SUSPENDED)
@@ -2861,7 +3061,7 @@
                  if (world_theme.unk8 & 1)
                      fn_1_D6D84(i);
                  if (events[EVENT_REND_EFC].state == EV_STATE_RUNNING
-@@ -753,22 +787,22 @@
+@@ -753,22 +788,22 @@
              u_reset_light_group_stack(i);
              stage = events[EVENT_STAGE].state;
              if (stage == EV_STATE_RUNNING || stage == EV_STATE_SUSPENDED)
@@ -2890,12 +3090,14 @@
          }
      }
      g_some_render_flag.flags &= ~8;
-@@ -1314,13 +1348,13 @@
+@@ -1314,13 +1349,15 @@
  void draw_stage_shadows(void)
  {
      if (events[EVENT_BALL].state == EV_STATE_RUNNING || events[EVENT_BALL].state == EV_STATE_SUSPENDED)
 -        draw_ball_shadow();
 +        SMBITA_RENDER_TIME(LOAD_RENDER_SHADOW_BALL, draw_ball_shadow());
++    if (smbita_controls_perf_mode && smbita_controls_perf_mode())
++        return;
      if (events[EVENT_ITEM].state == EV_STATE_RUNNING || events[EVENT_ITEM].state == EV_STATE_SUSPENDED)
 -        draw_item_shadows();
 +        SMBITA_RENDER_TIME(LOAD_RENDER_SHADOW_ITEMS, draw_item_shadows());
