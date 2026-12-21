@@ -455,7 +455,7 @@ static void finish_runtime_diagnostics(void) {
     smbita_cheats_clear_state();
     smbita_gxm_finish_diagnostics(log);
 #ifdef SMBITA_PGO_GENERATE
-    if (story_profile_complete) smbita_pgo_checkpoint(401);
+    smbita_pgo_checkpoint(story_profile_complete ? 401 : 0);
 #endif
     fflush(log);
 }
