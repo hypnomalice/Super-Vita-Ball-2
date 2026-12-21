@@ -87,8 +87,12 @@ Matches [GameTDB GM2E8P](https://www.gametdb.com/Wii/GM2E8P). If `game.iso` is m
 - **Scope:** Main Game only (`Party Game` and `Extras` are out of scope). `Options > Play Points` remains as a read-only vanilla counter.
 - **Story saves:** Just like GameCube, Story Mode only saves automatically if Autosave is enabled in `Options > Game Data` (or manually via `Start > Save` on the stage select screen).
 
-## Building and licensing
+## Credits, building, and licensing
 
 See [docs/BUILDING.md](docs/BUILDING.md) for pinned upstream revisions and build steps. Bug reports and PRs are welcome (please include mode, stage, clock speed, and release tag).
 
-Original Vita port code is licensed under [MIT](LICENSE). See [THIRD_PARTY.md](THIRD_PARTY.md) and `LICENSES/` for upstream and linked library notices.
+- **GameCube decompilation & PC runtime:** [smb2-decomp](https://github.com/girlyoulookthebest/smb2-decomp) and [smb2-pc](https://github.com/girlyoulookthebest/smb2-pc) by [girlyoulookthebest](https://github.com/girlyoulookthebest) and the SMB2 contributors (`CC0-1.0`).
+- **PS Vita shader & math libraries:** [vitaShaRK](https://github.com/Rinnegatamante/vitaShaRK) (`LGPL-3.0`) and [math-neon](https://github.com/Rinnegatamante/math-neon) by [Rinnegatamante](https://x.com/Rinnegatamante), and [SceShaccCgExt](https://github.com/bythos14/SceShaccCgExt) (`GPL-3.0`) by [bythos14](https://github.com/bythos14).
+- **Toolchain & system stubs:** [VitaSDK](https://vitasdk.org/).
+
+Original Vita port source code in this repository is licensed under [MIT](LICENSE). Because the distributed VPK statically links `SceShaccCgExt` (`GPL-3.0`) and `vitaShaRK` (`LGPL-3.0`), the combined VPK binary is distributed under [GPL-3.0](LICENSES/GPL-3.0.txt) terms. See [THIRD_PARTY.md](THIRD_PARTY.md) and [LICENSES/](LICENSES/) for full pinned commits and license notices.
