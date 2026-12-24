@@ -84,8 +84,14 @@ Matches [GameTDB GM2E8P](https://www.gametdb.com/Wii/GM2E8P). If `game.iso` is m
 - **Attract mode disabled:** Idle attract playback still triggers an unresolved GPU hang requiring a Vita reboot, so `SMBITA_ENABLE_ATTRACT_PLAYBACK=OFF` stays on in 1.1 (booting straight to Press Start works normally).
 - **Rare first-time shader compiles:** Any shader variant not in the 1,084-shader bank compiles once via `libshacccg.suprx` and caches to `ux0:data/SMBITA/gxm_sc/`.
 - **Story cutscenes:** Complex multi-character cutscenes can drop frames; press `Start` to skip.
-- **Scope:** Main Game only (`Party Game` and `Extras` are out of scope). `Options > Play Points` remains as a read-only vanilla counter.
+- **Scope:** Currently Main Game only (`Party Game` and `Extras` are planned for a future release). `Options > Play Points` remains as a read-only vanilla counter.
 - **Story saves:** Just like GameCube, Story Mode only saves automatically if Autosave is enabled in `Options > Game Data` (or manually via `Start > Save` on the stage select screen).
+
+## Planned Features (Roadmap)
+
+- **Locked 60 FPS everywhere in Performance Mode:** Close the final `~1–1.5 ms` Core 0 gap on the densest item/gear-heavy stages (*Boiling Pot* `279`, *Clock Tower* `46`) so every stage locks to 60 FPS even at stock 444 MHz.
+- **Party Games & Extras:** Rebase onto newer upstream `smb2-decomp` / `smb2-pc` revisions to bring back `Extras` and the decompiled Party Games (*Monkey Race 2*, *Target 2*, *Bowling 2*, *Boat*, *Dogfight*, *Baseball*, *Golf 2*, *Fight 2*, and *Billiards 2*; *Shot*, *Soccer*, and *Tennis* remain dependent on upstream decompilation).
+- **Online Live Ghost Racing:** Stream real-time ghost monkeys over PS Vita Wi-Fi so players can race Main Game stages together at full 60 FPS with zero input delay, alongside deterministic replay ghost sharing.
 
 ## Credits, building, and licensing
 
